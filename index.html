@@ -810,7 +810,7 @@ input,select,textarea{font-family:inherit}
 // ============================================================
 
 // ── Version ──────────────────────────────────────────────────
-const CURRENT_VERSION = '1.36.1';
+const CURRENT_VERSION = '1.37.1';
 
 // ── Theme — apply immediately to avoid flash of wrong theme ──
 (function() {
@@ -984,6 +984,32 @@ const GH = {
     await this.push();
   },
 
+  // Find an existing gist in this account by predicate (newest first)
+  async findGist(token, test) {
+    for (let p = 1; p <= 3; p++) {
+      const r = await fetch(`https://api.github.com/gists?per_page=100&page=${p}`, { headers: this._headers(token) });
+      if (!r.ok) throw new Error(`GitHub ${r.status}`);
+      const l = await r.json();
+      const g = l.find(test);
+      if (g) return g.id;
+      if (l.length < 100) break;
+    }
+    return null;
+  },
+  // Accept a bare ID or a pasted gist URL
+  parseGistId(v) { const m = (v||'').match(/[0-9a-f]{20,40}/i); return m ? m[0].toLowerCase() : ''; },
+  // Plain-English errors
+  friendly(e) {
+    const m = String(e.message || e);
+    if (/401/.test(m)) return 'GitHub rejected this token. It may be mistyped, expired or deleted. Create a new one (choose “No expiration”).';
+    if (/404/.test(m)) return 'GitHub couldn’t find that data. Make sure you’re signed in to the same GitHub account on both devices.';
+    if (/403/.test(m)) return 'GitHub says no. Check that the token has the “gist” box ticked, or wait a few minutes and retry.';
+    if (/Failed to fetch|NetworkError|Load failed/i.test(m)) return 'No internet connection. Try again when you’re online.';
+    return m;
+  },
+  makeCode() { const c = this.creds(); return c && c.gistId ? 'SPENDLY1-' + btoa(JSON.stringify({ t: c.token, g: c.gistId })) : ''; },
+  readCode(v) { try { const o = JSON.parse(atob((v||'').trim().replace(/^SPENDLY1-/, ''))); return o.t && o.g ? o : null; } catch { return null; } },
+
   // Validate a token has gist scope
   async validateToken(token) {
     const res = await fetch('https://api.github.com/user', { headers: this._headers(token) });
@@ -1001,6 +1027,43 @@ const GH = {
     if (diff < 60) return `${diff}m ago`;
     if (diff < 1440) return `${Math.round(diff/60)}h ago`;
     return d.toLocaleDateString('en-US',{month:'short',day:'numeric'});
+  },
+};
+
+// ── Pending charges (private Gist inbox) ──────────────────────
+const Pending = {
+  gid() { return DB.get('gh_pending_gist_id', null); },
+  async del(files) {
+    const c = GH.creds(), g = this.gid(); if (!c || !g || !Object.keys(files).length) return;
+    await fetch(`https://api.github.com/gists/${g}`, { method:'PATCH', headers:GH._headers(c.token), body:JSON.stringify({ files }) });
+  },
+  async setup() {
+    const c = GH.creds(); if (!c) throw new Error('Connect GitHub first');
+    let id = this.gid() || await GH.findGist(c.token, g => g.description === 'Spendly pending charges');
+    if (!id) {
+      const r = await fetch('https://api.github.com/gists', { method:'POST', headers:GH._headers(c.token),
+        body: JSON.stringify({ description:'Spendly pending charges', public:false, files:{ 'readme.txt':{ content:'Spendly pending charges inbox' } } }) });
+      if (!r.ok) throw new Error('GitHub ' + r.status);
+      id = (await r.json()).id;
+    }
+    DB.set('gh_pending_gist_id', id); return id;
+  },
+  async pull() {
+    const c = GH.creds(), g = this.gid(); if (!c || !g) return 0;
+    const r = await fetch(`https://api.github.com/gists/${g}`, { headers: GH._headers(c.token) });
+    if (!r.ok) throw new Error('GitHub ' + r.status);
+    const gist = await r.json();
+    const done = DB.get('pendingDone', {}), list = DB.get('pending', []);
+    const have = new Set(list.map(x => x.id)); let n = 0; const stale = {};
+    for (const [name, f] of Object.entries(gist.files || {})) {
+      if (!name.startsWith('pending_')) continue;
+      let o; try { o = JSON.parse(f.content); } catch { continue; }
+      if (done[o.id]) { stale[name] = null; continue; }
+      if (!have.has(o.id)) { list.push({ ...o, src:'text' }); n++; }
+    }
+    DB.set('pending', list);
+    try { await this.del(stale); } catch {}
+    return n;
   },
 };
 
@@ -1324,6 +1387,112 @@ const App = {
     }
   },
 
+  // ── Payee memory ─────────────────────────────────────────────
+  _payeeSuggest(p) {
+    const k = (p||'').trim().toLowerCase(); if (!k) return null;
+    const m = this.txs().filter(t => (t.payee||'').trim().toLowerCase()===k && t.category && !t.split_group);
+    if (!m.length) return null;
+    const top = (arr, f) => { const c={}; arr.forEach(t=>{const v=f(t)||''; c[v]=(c[v]||0)+1;}); const e=Object.entries(c).sort((a,b)=>b[1]-a[1])[0]; return {v:e[0], n:e[1]}; };
+    const c = top(m, t=>t.category);
+    if (c.n/m.length < 0.8) return null;           // mixed payee (e.g. Costco) → no auto-fill
+    const inCat = m.filter(t=>t.category===c.v), s = top(inCat, t=>t.subcategory);
+    return { category:c.v, subcategory: s.n/inCat.length>=0.8 ? s.v : '' };
+  },
+  _cleanDesc(s) { return (s||'').toUpperCase().replace(/[#*]\S*/g,' ').replace(/\d[\d-]*/g,' ').replace(/\s+[A-Z]{2}\s*$/,' ').replace(/\s+/g,' ').trim(); },
+  _resolvePayee(raw) {
+    const al = DB.get('payeeAliases', {}), key = this._cleanDesc(raw);
+    if (al[key]) return al[key];
+    const up = (raw||'').toUpperCase(); let best = '';
+    this.payees().forEach(p => { const q=p.toUpperCase(); if (q.length>=3 && up.includes(q) && q.length>best.length) best=p; });
+    return best || key.split(' ').slice(0,2).join(' ').toLowerCase().replace(/\b\w/g,c=>c.toUpperCase());
+  },
+
+  // ── Pending inbox ────────────────────────────────────────────
+  async _pendingPull(quiet) {
+    try { const n = await Pending.pull(); if (n) this.toast(`📥 ${n} new pending charge${n>1?'s':''}`); }
+    catch(e) { if (!quiet) this.toast('Pending sync failed: '+e.message, 'error'); }
+  },
+  _openPending() {
+    const cats = this.cats(), esc = x => String(x||'').replace(/"/g,'&quot;');
+    const list = DB.get('pending', []).slice().sort((a,b)=>(a.date<b.date?1:-1));
+    const ov = document.createElement('div'); ov.className = 'quick-add-overlay';
+    const rows = list.map(p => {
+      const payee = p.payee || this._resolvePayee(p.raw), sg = this._payeeSuggest(payee) || {category:'',subcategory:''};
+      return `<div class="pn-row" data-id="${p.id}" data-sub="${esc(sg.subcategory)}" style="background:var(--bg);border-radius:var(--r);padding:10px;margin-bottom:8px;">
+        <div style="display:flex;justify-content:space-between;font-size:13px;color:var(--t2);margin-bottom:6px;"><span>${p.date} · ${p.src==='statement'?'📄 statement':'💬 text'}</span><b style="color:var(--t1);font-size:15px;">${this._$(p.amount)}</b></div>
+        <input class="fi pn-payee" value="${esc(payee)}" style="margin-bottom:6px;">
+        <div style="display:flex;gap:6px;">
+          <select class="fs pn-cat" style="flex:1"><option value="">Category…</option>${cats.map(c=>`<option ${c.name===sg.category?'selected':''}>${c.name}</option>`).join('')}</select>
+          <select class="fs pn-sub" style="flex:1"></select>
+          <button class="pn-ok" style="width:40px;border:none;border-radius:var(--r);background:var(--green);color:#fff;font-size:18px;">✓</button>
+          <button class="pn-x" style="width:40px;border:none;border-radius:var(--r);background:rgba(255,59,48,.12);color:var(--red);font-size:16px;">✕</button>
+        </div></div>`; }).join('');
+    ov.innerHTML = `<div class="quick-add-sheet" style="max-height:85vh;overflow-y:auto;">
+      <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;"><div style="font-size:16px;font-weight:700;">Pending Charges (${list.length})</div>
+      <div style="display:flex;gap:8px;"><button id="pn-all" class="update-btn-later" style="font-size:13px;padding:5px 12px;">Approve all categorized</button><button id="pn-close" style="border:none;background:var(--bg);width:28px;height:28px;border-radius:50%;">✕</button></div></div>
+      ${!GH.creds() ? '<div style="font-size:13px;color:var(--t2);margin-bottom:10px;">Connect GitHub Sync first (Settings → GitHub Sync).</div>' : !Pending.gid() ? '<button class="btn-p" id="pn-setup" style="margin-bottom:10px;">Turn on text auto-logging</button>' : `<div style="font-size:12px;color:var(--t2);margin-bottom:10px;">Auto-logging ID for setup: <code>${Pending.gid()}</code> <button id="pn-copy" style="border:none;background:none;color:var(--blue);font-weight:600;">Copy</button></div>`}
+      ${rows || '<div style="text-align:center;color:var(--t2);padding:24px;">Nothing pending 🎉</div>'}</div>`;
+    document.body.appendChild(ov);
+    const fillSub = row => { const c = cats.find(x=>x.name===row.querySelector('.pn-cat').value), sel = row.querySelector('.pn-sub');
+      sel.innerHTML = '<option value="">Subcategory…</option>' + (c?c.subcategories:[]).map(x=>`<option ${x===row.dataset.sub?'selected':''}>${x}</option>`).join(''); };
+    const approve = row => {
+      const id = row.dataset.id, p = DB.get('pending', []).find(x=>x.id===id), cat = row.querySelector('.pn-cat').value;
+      if (!p || !cat) return false;
+      const payee = row.querySelector('.pn-payee').value.trim(), sub = row.querySelector('.pn-sub').value;
+      this.addTx({ amount:p.amount, date:p.date, payee, category:cat, subcategory:sub, note:'' });
+      const al = DB.get('payeeAliases', {}); al[this._cleanDesc(p.raw)] = payee; DB.set('payeeAliases', al);
+      this._dropPending(id); row.remove(); return true;
+    };
+    ov.querySelectorAll('.pn-row').forEach(row => {
+      fillSub(row);
+      row.querySelector('.pn-cat').onchange = () => { row.dataset.sub=''; fillSub(row); };
+      row.querySelector('.pn-ok').onclick = () => { if (!approve(row)) this.toast('Pick a category first','error'); };
+      row.querySelector('.pn-x').onclick = () => { this._dropPending(row.dataset.id); row.remove(); };
+    });
+    ov.querySelector('#pn-all').onclick = () => { let n=0; ov.querySelectorAll('.pn-row').forEach(r=>{ if(approve(r)) n++; }); this.toast(`✅ ${n} charge${n!==1?'s':''} logged`); };
+    ov.querySelector('#pn-close').onclick = () => ov.remove();
+    ov.addEventListener('click', e => { if (e.target===ov) ov.remove(); });
+    const su = ov.querySelector('#pn-setup');
+    if (su) su.onclick = async () => { try { await Pending.setup(); ov.remove(); this._openPending(); } catch(e) { this.toast(GH.friendly(e), 'error'); } };
+    const cp = ov.querySelector('#pn-copy');
+    if (cp) cp.onclick = async () => { try { await navigator.clipboard.writeText(Pending.gid()); this.toast('Copied ✓'); } catch {} };
+  },
+  _dropPending(id) {
+    DB.set('pending', DB.get('pending', []).filter(x=>x.id!==id));
+    const d = DB.get('pendingDone', {}); d[id] = new Date().toISOString(); DB.set('pendingDone', d);
+    Pending.del({ [`pending_${id}.json`]: null }).catch(()=>{});
+  },
+
+  // ── Statement reconciliation (Fidelity CSV) ──────────────────
+  _reconcileCSV(file) {
+    if (!file) return;
+    const r = new FileReader();
+    r.onload = () => {
+      const split = l => (l.match(/("([^"]|"")*"|[^,]*)(,|$)/g)||[]).map(x=>x.replace(/,$/,'').replace(/^"|"$/g,'').replace(/""/g,'"'));
+      const lines = String(r.result).split(/\r?\n/).filter(Boolean), h = split(lines[0]).map(x=>x.trim().toLowerCase());
+      const iD=h.indexOf('date'), iN=h.indexOf('name'), iA=h.indexOf('amount');
+      if (iD<0||iN<0||iA<0) { this.toast('Unrecognized CSV (need Date, Name, Amount)','error'); return; }
+      const day = d => new Date(d+'T00:00').getTime()/864e5;
+      const pool = [...this.txs(), ...DB.get('pending',[]).filter(p=>p.src==='text')].map(t=>({a:+t.amount, d:day(t.date), used:false}));
+      const pend = DB.get('pending', []), done = DB.get('pendingDone', {}), seen = {}; let matched=0, added=0;
+      lines.slice(1).forEach(l => {
+        const c = split(l), date = c[iD], name = (c[iN]||'').trim(), amt = -parseFloat(c[iA]);
+        if (!date || isNaN(amt) || /PAYMENT/i.test(name)) return;
+        let best = null;
+        pool.forEach(t => { const dd=Math.abs(t.d-day(date)); if(!t.used && Math.abs(t.a-amt)<.005 && dd<=5 && (!best||dd<best.dd)) best={t,dd}; });
+        if (best) { best.t.used = true; matched++; return; }
+        const k = `${date}_${amt}_${this._cleanDesc(name)}`; seen[k]=(seen[k]||0)+1;
+        const id = 'st_' + k.replace(/[^A-Za-z0-9._-]/g,'') + '_' + seen[k];
+        if (done[id] || pend.some(p=>p.id===id)) return;
+        pend.push({ id, amount:amt, date, raw:name, src:'statement' }); added++;
+      });
+      DB.set('pending', pend);
+      this.toast(`${matched} matched · ${added} missing → Pending`);
+      if (added) this._openPending();
+    };
+    r.readAsText(file);
+  },
+
   addTx(data) {
     const txs = this.txs();
     const tx = { id: crypto.randomUUID(), createdAt: new Date().toISOString(), ...data };
@@ -1611,7 +1780,7 @@ const App = {
       if (!confirm('Pull will overwrite your local data with GitHub. Continue?')) return;
       status('⏳ Pulling…');
       try { await GH.pull(); this.renderView(this.s.view); status('✅ Pulled from GitHub!'); }
-      catch(e) { status(`❌ ${e.message}`); }
+      catch(e) { status(`❌ ${GH.friendly(e)}`); }
     };
     ov.querySelector('#push-btn').onclick = async () => {
       status('⏳ Pushing…');
@@ -2904,6 +3073,12 @@ const App = {
         </div>
       </div>
 
+      <div class="section-lbl">Auto-logging</div>
+      <div class="group" style="margin-bottom:12px;">
+        <div class="set-item" id="pend-open" style="cursor:pointer;"><div class="set-icon" style="background:var(--orange,#FF9500);">📥</div><div style="flex:1;"><div class="set-name">Pending Charges (${DB.get('pending',[]).length})</div><div style="font-size:12px;color:var(--t2);">Review texted &amp; statement charges</div></div></div>
+        <div class="set-item" id="recon-open" style="cursor:pointer;"><div class="set-icon" style="background:var(--indigo);">📄</div><div style="flex:1;"><div class="set-name">Reconcile Statement</div><div style="font-size:12px;color:var(--t2);">Upload Fidelity CSV, flag missing charges</div></div></div>
+        <input type="file" id="recon-file" accept=".csv" class="hidden">
+      </div>
       <div class="section-lbl">Import &amp; Export</div>
       <div class="imp-exp-grid" style="margin-bottom:8px;">
         <div class="ie-btn" id="exp-csv"><div class="ie-icon" style="background:rgba(52,199,89,.12);">📤</div><span>Export CSV</span></div>
@@ -2991,6 +3166,9 @@ const App = {
     document.getElementById('imp-csv').onclick  = ()=>document.getElementById('csv-file-input').click();
     document.getElementById('csv-file-input').onchange = e=>this._importCSV(e.target.files[0]);
     document.getElementById('imp-info').onclick = ()=>this._showCSVFormat();
+    document.getElementById('pend-open').onclick = ()=>this._openPending();
+    document.getElementById('recon-open').onclick = ()=>document.getElementById('recon-file').click();
+    document.getElementById('recon-file').onchange = e=>{ this._reconcileCSV(e.target.files[0]); e.target.value=''; };
 
     // Reminder toggle
     document.getElementById('remind-toggle').onclick = () => {
@@ -3332,45 +3510,34 @@ const App = {
         <div class="set-item" id="gh-sync-now" style="cursor:pointer;"><div class="set-icon" style="background:var(--blue);">🔄</div><div style="flex:1;"><div class="set-name">Sync Now</div><div style="font-size:12px;color:var(--t2);">Merge &amp; push latest data</div></div></div>
         <div class="set-item" id="gh-pull" style="cursor:pointer;"><div class="set-icon" style="background:var(--indigo);">⬇️</div><div style="flex:1;"><div class="set-name">Pull from GitHub</div><div style="font-size:12px;color:var(--t2);">Replace local with remote</div></div></div>
         <div class="set-item" id="gh-push" style="cursor:pointer;"><div class="set-icon" style="background:var(--teal);">⬆️</div><div style="flex:1;"><div class="set-name">Push to GitHub</div><div style="font-size:12px;color:var(--t2);">Replace remote with local</div></div></div>
+        <div class="set-item" id="gh-link-dev" style="cursor:pointer;"><div class="set-icon" style="background:var(--green);">📱</div><div style="flex:1;"><div class="set-name">Link Another Device</div><div style="font-size:12px;color:var(--t2);">Get a code for your iPhone / Mac</div></div></div>
         <div class="set-item" id="gh-disconnect" style="cursor:pointer;"><div class="set-icon" style="background:var(--red);">🔌</div><span class="set-name" style="color:var(--red);">Disconnect GitHub</span></div>
       </div>
       <div id="gh-op-status" style="text-align:center;font-size:13px;color:var(--t2);padding:4px 16px 12px;min-height:24px;"></div>
       ` : `
       <!-- Setup form -->
-      <div class="section-lbl" style="padding:0 16px 8px;">Step 1 — Create a GitHub token</div>
-      <div class="group" style="margin-bottom:4px;">
-        <div class="grow" style="flex-direction:column;align-items:flex-start;gap:6px;">
+      <div style="padding:0 16px 8px;">
+        <div class="section-lbl" style="padding:0 0 8px;">Already set up on your iPhone or Mac?</div>
+        <input class="fi" id="gh-code-inp" type="text" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" placeholder="Paste your setup code">
+        <button class="btn-full" id="gh-code-btn" style="background:var(--indigo);">Link with Setup Code</button>
+        <div style="font-size:12px;color:var(--t2);margin-top:6px;line-height:1.5;">On the other device: Settings → GitHub Sync → <strong>Link Another Device</strong>. Send yourself the code by AirDrop, Messages or Notes.</div>
+      </div>
+      <div class="section-lbl" style="padding:16px 16px 8px;">First time? Connect your GitHub account</div>
+      <div class="group" style="margin-bottom:8px;">
+        <div class="grow" style="flex-direction:column;align-items:flex-start;gap:8px;">
           <div style="font-size:13px;color:var(--t2);line-height:1.6;">
-            1. Go to <strong>github.com → Settings → Developer settings → Personal access tokens → Tokens (classic)</strong><br>
-            2. Click <strong>Generate new token (classic)</strong><br>
-            3. Give it any name (e.g. "Spendly")<br>
-            4. Check only the <strong>gist</strong> scope<br>
-            5. Click <strong>Generate token</strong> and copy it
+            <strong>1.</strong> No GitHub account yet? Make a free one at <strong>github.com/signup</strong>. Use the same account on your iPhone and Mac.<br>
+            <strong>2.</strong> Tap the button below. Set <strong>Expiration → No expiration</strong>, scroll down and tap the green <strong>Generate token</strong>, then copy the code that starts with <code>ghp_</code>.
           </div>
-          <a href="https://github.com/settings/tokens/new?description=Spendly&scopes=gist" target="_blank"
-             style="display:inline-block;padding:9px 16px;background:var(--blue);color:#fff;border-radius:10px;font-size:13px;font-weight:700;text-decoration:none;margin-top:4px;">
-            Open GitHub Token Page ↗
-          </a>
+          <a href="https://github.com/settings/tokens/new?description=Spendly&scopes=gist" target="_blank" style="display:inline-block;padding:9px 16px;background:var(--blue);color:#fff;border-radius:10px;font-size:13px;font-weight:700;text-decoration:none;">Open GitHub Token Page ↗</a>
+          <div style="font-size:13px;color:var(--t2);"><strong>3.</strong> Paste it here and tap Connect:</div>
         </div>
       </div>
-
-      <div class="section-lbl" style="padding:12px 16px 8px;">Step 2 — Paste your token</div>
-      <div style="padding:0 16px;">
-        <div class="ff" style="margin-bottom:10px;">
-          <label class="fl">GitHub Personal Access Token</label>
-          <input class="fi" id="gh-token-inp" type="password" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" placeholder="ghp_xxxxxxxxxxxxxxxxxxxx">
-        </div>
-        <div id="gh-validate-status" style="font-size:13px;color:var(--t2);margin-bottom:10px;min-height:18px;"></div>
-        <button class="btn-full" id="gh-connect-btn" style="margin-top:0;">Connect &amp; Create Gist</button>
-      </div>
-
-      <div class="section-lbl" style="padding:16px 16px 8px;">Already have a Gist from another device?</div>
-      <div style="padding:0 16px 16px;">
-        <div class="ff" style="margin-bottom:10px;">
-          <label class="fl">Existing Gist ID (optional)</label>
-          <input class="fi" id="gh-gist-inp" type="text" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" placeholder="e.g. a1b2c3d4e5f6…">
-        </div>
-        <button class="btn-full" id="gh-link-btn" style="margin-top:0;background:var(--indigo);">Link Existing Gist &amp; Pull</button>
+      <div style="padding:0 16px 8px;">
+        <input class="fi" id="gh-token-inp" type="password" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" placeholder="ghp_xxxxxxxxxxxxxxxxxxxx">
+        <div id="gh-validate-status" style="font-size:13px;color:var(--t2);margin:8px 0;min-height:18px;line-height:1.5;"></div>
+        <button class="btn-full" id="gh-connect-btn" style="margin-top:0;">Connect</button>
+        <div style="font-size:12px;color:var(--t3);margin-top:8px;line-height:1.5;">Spendly automatically finds your existing data or creates a private place to store it. No Gist ID needed.</div>
       </div>
       `}
       <div style="height:8px;"></div>
@@ -3383,18 +3550,18 @@ const App = {
       document.getElementById('gh-sync-now').onclick = async () => {
         status('⏳ Syncing…');
         try { await GH.sync(); this.renderView(this.s.view); this._buildGitHubSetup(); }
-        catch(e) { status(`❌ ${e.message}`); }
+        catch(e) { status(`❌ ${GH.friendly(e)}`); }
       };
       document.getElementById('gh-pull').onclick = async () => {
         if (!confirm('This will overwrite your local data with GitHub data. Continue?')) return;
         status('⏳ Pulling…');
         try { await GH.pull(); this.renderView(this.s.view); this._buildGitHubSetup(); this.toast('Pulled from GitHub ✓'); }
-        catch(e) { status(`❌ ${e.message}`); }
+        catch(e) { status(`❌ ${GH.friendly(e)}`); }
       };
       document.getElementById('gh-push').onclick = async () => {
         status('⏳ Pushing…');
         try { await GH.push(); status('✅ Pushed successfully!'); this.toast('Pushed to GitHub ✓'); }
-        catch(e) { status(`❌ ${e.message}`); }
+        catch(e) { status(`❌ ${GH.friendly(e)}`); }
       };
       document.getElementById('gh-disconnect').onclick = () => {
         if (!confirm('Disconnect GitHub? Your local data will remain untouched.')) return;
@@ -3404,52 +3571,39 @@ const App = {
         this.toast('GitHub disconnected');
       };
     } else {
-      const statusEl = id => document.getElementById(id);
+      const st = h => { const el = document.getElementById('gh-validate-status'); if (el) el.innerHTML = h; };
+      const done = msg => { this.renderView(this.s.view); this._updateSyncDot(); this._buildGitHubSetup(); this.toast(msg); };
       document.getElementById('gh-connect-btn').onclick = async () => {
         const token = document.getElementById('gh-token-inp').value.trim();
         if (!token) { this.toast('Paste your token first', 'error'); return; }
-        statusEl('gh-validate-status').textContent = '⏳ Validating token…';
+        st('⏳ Checking token…');
         try {
           const login = await GH.validateToken(token);
-          statusEl('gh-validate-status').innerHTML = `✅ Logged in as <strong>@${login}</strong> — creating Gist…`;
           DB.set('gh_token', token);
-          const existingGist = document.getElementById('gh-gist-inp')?.value.trim();
-          if (existingGist) {
-            DB.set('gh_gist_id', existingGist);
-            await GH.pull();
-            this.renderView(this.s.view);
-          } else {
-            await GH.createGist(token);
-          }
-          this._updateSyncDot();
-          this._buildGitHubSetup();
-          this.toast('GitHub connected! 🎉');
-        } catch(e) {
-          DB.set('gh_token', null);
-          statusEl('gh-validate-status').innerHTML = `❌ ${e.message}`;
-        }
+          st(`✅ Signed in as <strong>@${login}</strong>. Looking for your Spendly data…`);
+          const found = await GH.findGist(token, g => g.files && g.files['spendly-data.json']);
+          if (found) { DB.set('gh_gist_id', found); await GH.sync(); done('Linked to your existing data ✓'); }
+          else { await GH.createGist(token); done('Connected! 🎉'); }
+        } catch (e) { DB.set('gh_token', null); DB.set('gh_gist_id', null); st('❌ ' + GH.friendly(e)); }
       };
-      document.getElementById('gh-link-btn').onclick = async () => {
-        const token  = document.getElementById('gh-token-inp').value.trim();
-        const gistId = document.getElementById('gh-gist-inp').value.trim();
-        if (!token)  { this.toast('Paste your token first', 'error'); return; }
-        if (!gistId) { this.toast('Paste a Gist ID first', 'error'); return; }
-        document.getElementById('gh-validate-status').textContent = '⏳ Connecting…';
+      document.getElementById('gh-code-btn').onclick = async () => {
+        const o = GH.readCode(document.getElementById('gh-code-inp').value);
+        if (!o) { this.toast('That code doesn’t look right. Copy it again in full.', 'error'); return; }
+        st('⏳ Linking…');
         try {
-          await GH.validateToken(token);
-          DB.set('gh_token', token);
-          DB.set('gh_gist_id', gistId);
-          await GH.pull();
-          this.renderView(this.s.view);
-          this._updateSyncDot();
-          this._buildGitHubSetup();
-          this.toast('Linked & pulled from GitHub ✓');
-        } catch(e) {
-          DB.set('gh_token', null); DB.set('gh_gist_id', null);
-          document.getElementById('gh-validate-status').innerHTML = `❌ ${e.message}`;
-        }
+          await GH.validateToken(o.t);
+          DB.set('gh_token', o.t); DB.set('gh_gist_id', o.g);
+          await GH.sync(); done('Linked ✓');
+        } catch (e) { DB.set('gh_token', null); DB.set('gh_gist_id', null); st('❌ ' + GH.friendly(e)); }
       };
     }
+    const ld = document.getElementById('gh-link-dev');
+    if (ld) ld.onclick = async () => {
+      const code = GH.makeCode();
+      try { await navigator.clipboard.writeText(code); } catch {}
+      if (navigator.share) { try { await navigator.share({ text: code }); return; } catch {} }
+      this.toast('Setup code copied. Paste it on your other device 📋');
+    };
   },
 
   // ── First-run onboarding ─────────────────────────────────────
@@ -4340,10 +4494,24 @@ const App = {
       acList.innerHTML = matches.slice(0,6).map(p=>`<div class="ac-item">${p}</div>`).join('');
       acList.classList.remove('hidden');
       acList.querySelectorAll('.ac-item').forEach(item => {
-        item.addEventListener('mousedown', e => { e.preventDefault(); payeeInp.value=item.textContent; acList.classList.add('hidden'); });
+        item.addEventListener('mousedown', e => { e.preventDefault(); payeeInp.value=item.textContent; acList.classList.add('hidden'); setTimeout(autofill); });
       });
     });
     payeeInp.addEventListener('blur', () => setTimeout(()=>acList.classList.add('hidden'),150));
+    // Auto-fill category from payee history (only if user hasn't picked one)
+    let catTouched = !isNew;
+    ov.addEventListener('change', e => { if (e.isTrusted && e.target.closest && e.target.closest('#ts-budget-cats')) catTouched = true; });
+    const autofill = () => {
+      if (catTouched) return;
+      const sg = this._payeeSuggest(payeeInp.value); if (!sg) return;
+      ov.querySelectorAll('.plan-cat-sel').forEach(sel => {
+        if (![...sel.options].some(o=>o.value===sg.category)) return;
+        sel.value = sg.category; const r = sel.dataset.plan;
+        this._fillSubSelect(`ts-sub-${r}`, `ts-sub-ff-${r}`, sg.category, sg.subcategory, ov);
+      });
+    };
+    payeeInp.addEventListener('change', autofill);
+    payeeInp.addEventListener('blur', autofill);
 
     // ── Dynamic per-plan category rows ───────────────────────────
     const buildCatRow = (planId, planName, planColor, existingCat, existingSub) => {
@@ -5075,7 +5243,11 @@ const App = {
   _catEmoji(cat){ return this._catIcon(cat); },
 };
 
-document.addEventListener('DOMContentLoaded', () => App.init());
+document.addEventListener('DOMContentLoaded', () => {
+  App.init();
+  setTimeout(() => App._pendingPull(true), 1500);
+  document.addEventListener('visibilitychange', () => { if (!document.hidden) App._pendingPull(true); });
+});
 </script>
 </body>
 </html>

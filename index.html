@@ -803,6 +803,44 @@ input,select,textarea{font-family:inherit}
 
 <!-- Update banner (injected by JS when update available) -->
 <div id="update-banner" style="display:none;"></div>
+<script type="text/plain" id="worker-src">// Cloudflare Worker: receives Fidelity texts from an iPhone Shortcut,
+// writes one pending_<id>.json file per charge into a private Gist.
+// Secrets (Worker → Settings → Variables, type "Secret"):
+//   GITHUB_TOKEN, PENDING_GIST_ID, SPENDLY_KEY
+export default {
+  async fetch(req, env) {
+    if (req.method !== 'POST') return new Response('ok');
+    if (req.headers.get('x-spendly-key') !== env.SPENDLY_KEY) return new Response('forbidden', { status: 403 });
+
+    const { text = '', date = '' } = await req.json().catch(() => ({}));
+    const m = text.match(/charged \$([\d,]+\.\d{2}) at (.+?)\. Msg&Data/i) ||
+              text.match(/transaction of \$([\d,]+\.\d{2}) at (.+?) was made/i);
+    if (!m) return new Response('unparsed', { status: 422 });
+
+    const amount = parseFloat(m[1].replace(/,/g, '')), raw = m[2].trim();
+    const gh = { Authorization: `Bearer ${env.GITHUB_TOKEN}`, 'User-Agent': 'spendly-worker', 'Content-Type': 'application/json' };
+    const url = `https://api.github.com/gists/${env.PENDING_GIST_ID}`;
+
+    // Card-not-present charges send two texts: skip a repeat within 15 min
+    const gist = await (await fetch(url, { headers: gh })).json();
+    const now = Date.now();
+    for (const [name, f] of Object.entries(gist.files || {})) {
+      if (!name.startsWith('pending_')) continue;
+      try {
+        const o = JSON.parse(f.content);
+        if (o.amount === amount && o.raw.toLowerCase() === raw.toLowerCase() && now - o.received < 15 * 60e3)
+          return new Response('duplicate');
+      } catch {}
+    }
+
+    const id = crypto.randomUUID();
+    const item = { id, amount, raw, date: date || new Date().toISOString().slice(0, 10), received: now };
+    const r = await fetch(url, { method: 'PATCH', headers: gh,
+      body: JSON.stringify({ files: { [`pending_${id}.json`]: { content: JSON.stringify(item) } } }) });
+    return new Response(r.ok ? 'saved' : 'github error', { status: r.ok ? 200 : 502 });
+  },
+};
+</script>
 
 <script>
 // ============================================================
@@ -810,7 +848,7 @@ input,select,textarea{font-family:inherit}
 // ============================================================
 
 // ── Version ──────────────────────────────────────────────────
-const CURRENT_VERSION = '1.37.1';
+const CURRENT_VERSION = '1.38.0';
 
 // ── Theme — apply immediately to avoid flash of wrong theme ──
 (function() {
@@ -1387,6 +1425,100 @@ const App = {
     }
   },
 
+  // ── Setup Guide ──────────────────────────────────────────────
+  _copy(text, msg) { return navigator.clipboard.writeText(text).then(()=>this.toast(msg||'Copied ✓')).catch(()=>this.toast('Copy failed — try again','error')); },
+  _workerKey() { let k = DB.get('workerKey', null); if (!k) { k = (crypto.randomUUID()+crypto.randomUUID()).replace(/-/g,''); DB.set('workerKey', k); } return k; },
+  _guideData() {
+    const A = (label, act) => ({ label, act });
+    return [
+    { id:'sync', icon:'🔄', title:'Sync iPhone & Mac', sub:'About 5 minutes, one time',
+      steps:[
+        { t:'What this does', b:'Spendly keeps your data in a <strong>private spot on GitHub</strong> (a free service). Any device you connect shows the same budget. Nobody else can see it.<br><br>You’ll need a free GitHub account and your iPhone or Mac.' },
+        { t:'Make a free GitHub account', b:'Already have one? Skip to the next step.<br><br>Otherwise tap below and sign up. <strong>Use the same account on your iPhone and Mac.</strong>', acts:[A('Open github.com/signup ↗','signup')] },
+        { t:'Create your key (token)', b:'A token is a long password that lets Spendly save to your GitHub.<br><br>1. Tap the button below.<br>2. Set <strong>Expiration</strong> to <strong>No expiration</strong>.<br>3. Scroll down and tap the green <strong>Generate token</strong>.<br>4. <strong>Copy</strong> the code starting with <code>ghp_</code>. GitHub only shows it once.', acts:[A('Open GitHub token page ↗','tokenpage')] },
+        { t:'Connect Spendly', b:'Go to the GitHub Sync screen, paste the token, and tap <strong>Connect</strong>. Spendly finds or creates your storage automatically.', acts:[A('Go to GitHub Sync →','gosync')] },
+        { t:'Add your second device', b:'<strong>1.</strong> On the connected device: Settings → GitHub Sync → <strong>Link Another Device</strong> (or tap below). A setup code is copied.<br><strong>2.</strong> Send it to yourself by AirDrop, Messages or Notes.<br><strong>3.</strong> On the other device, open Spendly, go to Settings → GitHub Sync, paste it, and tap <strong>Link with Setup Code</strong>.<br><br><strong>Tip:</strong> On iPhone, open Spendly in Safari → Share → <strong>Add to Home Screen</strong>. On Mac Safari, File → <strong>Add to Dock</strong>.', acts:[A('Copy my setup code','copycode')] },
+      ]},
+    { id:'autolog', icon:'💬', title:'Auto-log Fidelity texts', sub:'About 15 minutes, one time',
+      steps:[
+        { t:'How it works', b:'When Fidelity texts you about a charge, your iPhone passes the text to a small free service. That service drops it into your <strong>Pending Charges</strong> inbox. You approve new charges with one tap.<br><br>You’ll need: ✅ Sync connected (guide above), a free <strong>Cloudflare</strong> account, and your iPhone.' },
+        { t:'Turn on the inbox', b:'This creates a private inbox for pending charges in your GitHub.', acts:[A('Turn on pending inbox','setuppending')] },
+        { t:'Create the free service', b:'1. Sign up at Cloudflare (free).<br>2. Go to <strong>Workers &amp; Pages → Create → Start with Hello World → Deploy</strong>.<br>3. Tap <strong>Edit code</strong>, delete everything, paste the code you copy below, and tap <strong>Deploy</strong>.<br>4. Note the web address ending in <code>.workers.dev</code>. You’ll need it in the last step.', acts:[A('Open Cloudflare ↗','cloudflare'),A('Copy service code','copyworker')] },
+        { t:'Add three secret settings', b:'In your Worker: <strong>Settings → Variables and Secrets → Add</strong>. Choose type <strong>Secret</strong> and add each name below. Paste the value you copy, then <strong>Deploy</strong>.<br><br><code>GITHUB_TOKEN</code> your token<br><code>PENDING_GIST_ID</code> your inbox ID<br><code>SPENDLY_KEY</code> a private password for your phone', acts:[A('Copy GITHUB_TOKEN value','copytoken'),A('Copy PENDING_GIST_ID value','copyid'),A('Copy SPENDLY_KEY value','copykey')] },
+        { t:'Set up the iPhone Shortcut', b:'<strong>Shortcuts app → Automation → + → Message.</strong><br>• Message Contains: <code>Fidelity</code><br>• Choose <strong>Run Immediately</strong>.<br>• Add action <strong>Get Contents of URL</strong>:<br>&nbsp;&nbsp;– URL: your <code>.workers.dev</code> address<br>&nbsp;&nbsp;– Method: <strong>POST</strong><br>&nbsp;&nbsp;– Headers: <code>x-spendly-key</code> = your SPENDLY_KEY value<br>&nbsp;&nbsp;– Request Body: <strong>JSON</strong>. Add <code>text</code> = <strong>Shortcut Input</strong>, and <code>date</code> = <strong>Current Date</strong> formatted as <code>yyyy-MM-dd</code>.', acts:[A('Copy SPENDLY_KEY value','copykey')] },
+        { t:'Try it', b:'After your next card charge, open <strong>Pending Charges</strong>. The charge appears with the payee and category filled in if Spendly recognizes the store. Tap ✓ to approve.<br><br>If nothing appears, check that your Shortcut ran and that the three secrets match.', acts:[A('Open Pending Charges','gopending')] },
+      ]},
+    { id:'statement', icon:'📄', title:'Check a card statement', sub:'2 minutes, any time',
+      steps:[
+        { t:'Download from Fidelity', b:'In Fidelity’s website: your credit card → <strong>Statements / Activity → Download → CSV</strong>.' },
+        { t:'Upload it', b:'Spendly matches each statement charge against what you’ve logged. Anything missing is flagged and added to Pending Charges.', acts:[A('Choose CSV…','gorecon')] },
+        { t:'Review what’s missing', b:'Fix the payee or category if needed, then tap ✓. Re-uploading the same file won’t create duplicates.', acts:[A('Open Pending Charges','gopending')] },
+      ]},
+    { id:'tips', icon:'✨', title:'Everyday tips', sub:'Quick wins',
+      steps:[
+        { t:'Log fast', b:'Tap <strong>+</strong> for Quick Add. Use <strong>Full Form</strong> for payee, notes and subcategory. When you type a store you’ve used before, the category fills in by itself. Stores with mixed categories (like Costco) are left for you to choose.' },
+        { t:'Stay in sync', b:'Spendly syncs when you open it and after changes. Settings → GitHub Sync → <strong>Sync Now</strong> forces it.' },
+        { t:'Something wrong?', b:'<strong>Sync error:</strong> the token may have expired. Make a new one (No expiration) and reconnect.<br><strong>“Not found”:</strong> both devices must use the same GitHub account.<br><strong>No pending charges:</strong> check the Shortcut ran and the Worker secrets are correct.' },
+      ]},
+    ];
+  },
+  _openGuide(startId) {
+    const guides = this._guideData();
+    const ov = document.createElement('div'); ov.className = 'quick-add-overlay';
+    document.body.appendChild(ov);
+    const close = () => ov.remove();
+    ov.addEventListener('click', e => { if (e.target===ov) close(); });
+    const synced = !!GH.creds()?.gistId, inbox = !!Pending.gid();
+    const hub = () => {
+      ov.innerHTML = `<div class="quick-add-sheet" style="max-height:88vh;overflow-y:auto;">
+        <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:12px;"><div style="font-size:18px;font-weight:800;">Setup Guide</div><button id="g-x" style="border:none;background:var(--bg);width:28px;height:28px;border-radius:50%;">✕</button></div>
+        <div style="font-size:13px;color:var(--t2);margin-bottom:12px;line-height:1.5;">Pick a topic. You can come back here any time from <strong>Settings → Setup Guide</strong>.</div>
+        ${guides.map(g=>{ const ok = (g.id==='sync'&&synced)||(g.id==='autolog'&&inbox);
+          return `<div class="g-row" data-g="${g.id}" style="display:flex;align-items:center;gap:12px;background:var(--bg);border-radius:var(--r);padding:12px;margin-bottom:8px;cursor:pointer;">
+          <div style="font-size:26px;">${g.icon}</div><div style="flex:1;"><div style="font-weight:700;">${g.title}</div><div style="font-size:12px;color:var(--t2);">${g.sub}</div></div>
+          <div style="font-size:12px;font-weight:700;color:${ok?'var(--green)':'var(--t3)'};">${ok?'✅ Done':'›'}</div></div>`; }).join('')}
+        <button id="g-tour" style="width:100%;margin-top:6px;padding:12px;border-radius:var(--r);background:none;border:1px solid var(--border2);color:var(--t1);font-weight:600;">🎬 Replay the welcome tour</button></div>`;
+      ov.querySelector('#g-x').onclick = close;
+      ov.querySelectorAll('.g-row').forEach(r => r.onclick = () => run(guides.find(g=>g.id===r.dataset.g), 0));
+      ov.querySelector('#g-tour').onclick = () => { close(); DB.set('onboardingDone', false); this._showOnboarding(); };
+    };
+    const act = async name => {
+      try {
+        if (name==='signup') window.open('https://github.com/signup','_blank');
+        else if (name==='tokenpage') window.open('https://github.com/settings/tokens/new?description=Spendly&scopes=gist','_blank');
+        else if (name==='cloudflare') window.open('https://dash.cloudflare.com/sign-up','_blank');
+        else if (name==='gosync') { close(); this._buildGitHubSetup(); }
+        else if (name==='gopending') { close(); this._openPending(); }
+        else if (name==='gorecon') { close(); const f = document.createElement('input'); f.type='file'; f.accept='.csv'; f.onchange = () => this._reconcileCSV(f.files[0]); f.click(); }
+        else if (name==='copycode') { const c = GH.makeCode(); c ? this._copy(c,'Setup code copied. Paste it on your other device 📋') : this.toast('Connect GitHub first (step 4)','error'); }
+        else if (name==='setuppending') { if (!GH.creds()) { this.toast('Connect GitHub first (Sync guide)','error'); return; } const id = await Pending.setup(); this.toast('Inbox ready ✓'); }
+        else if (name==='copyworker') this._copy(document.getElementById('worker-src').textContent.trim(),'Service code copied ✓');
+        else if (name==='copytoken') { const c = GH.creds(); c ? this._copy(c.token,'Token copied. Keep it private.') : this.toast('Connect GitHub first','error'); }
+        else if (name==='copyid') { Pending.gid() ? this._copy(Pending.gid(),'Inbox ID copied ✓') : this.toast('Do “Turn on the inbox” first','error'); }
+        else if (name==='copykey') this._copy(this._workerKey(),'Private password copied ✓');
+      } catch(e) { this.toast(GH.friendly(e),'error'); }
+    };
+    const run = (g, i) => {
+      const st = g.steps[i], last = i === g.steps.length-1;
+      ov.innerHTML = `<div class="quick-add-sheet" style="max-height:88vh;overflow-y:auto;">
+        <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:4px;"><button id="g-hub" style="border:none;background:none;color:var(--blue);font-weight:600;">‹ All guides</button><button id="g-x" style="border:none;background:var(--bg);width:28px;height:28px;border-radius:50%;">✕</button></div>
+        <div style="font-size:12px;color:var(--t3);font-weight:700;margin:6px 0 2px;">${g.icon} ${g.title.toUpperCase()} · STEP ${i+1} OF ${g.steps.length}</div>
+        <div style="font-size:20px;font-weight:800;margin-bottom:10px;">${st.t}</div>
+        <div style="font-size:15px;color:var(--t2);line-height:1.65;margin-bottom:14px;">${st.b}</div>
+        ${(st.acts||[]).map((a,k)=>`<button class="btn-p g-act" data-k="${k}" style="margin-bottom:8px;">${a.label}</button>`).join('')}
+        <div style="display:flex;gap:8px;margin-top:8px;">
+          ${i>0?'<button id="g-back" style="flex:1;padding:13px;border-radius:var(--r);background:var(--bg);border:none;font-weight:600;color:var(--t1);">Back</button>':''}
+          <button id="g-next" style="flex:2;padding:13px;border-radius:var(--r);background:var(--blue);color:#fff;border:none;font-weight:700;">${last?'Done':'Next'}</button></div></div>`;
+      ov.querySelector('#g-x').onclick = close;
+      ov.querySelector('#g-hub').onclick = hub;
+      ov.querySelectorAll('.g-act').forEach(b => b.onclick = () => act(st.acts[+b.dataset.k].act));
+      const bk = ov.querySelector('#g-back'); if (bk) bk.onclick = () => run(g, i-1);
+      ov.querySelector('#g-next').onclick = () => last ? hub() : run(g, i+1);
+    };
+    const g0 = startId && guides.find(g=>g.id===startId);
+    g0 ? run(g0, 0) : hub();
+  },
+
   // ── Payee memory ─────────────────────────────────────────────
   _payeeSuggest(p) {
     const k = (p||'').trim().toLowerCase(); if (!k) return null;
@@ -1429,7 +1561,7 @@ const App = {
         </div></div>`; }).join('');
     ov.innerHTML = `<div class="quick-add-sheet" style="max-height:85vh;overflow-y:auto;">
       <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;"><div style="font-size:16px;font-weight:700;">Pending Charges (${list.length})</div>
-      <div style="display:flex;gap:8px;"><button id="pn-all" class="update-btn-later" style="font-size:13px;padding:5px 12px;">Approve all categorized</button><button id="pn-close" style="border:none;background:var(--bg);width:28px;height:28px;border-radius:50%;">✕</button></div></div>
+      <div style="display:flex;gap:8px;"><button id="pn-all" class="update-btn-later" style="font-size:13px;padding:5px 12px;">Approve all categorized</button><button id="pn-help" style="border:none;background:var(--bg);width:28px;height:28px;border-radius:50%;">?</button><button id="pn-close" style="border:none;background:var(--bg);width:28px;height:28px;border-radius:50%;">✕</button></div></div>
       ${!GH.creds() ? '<div style="font-size:13px;color:var(--t2);margin-bottom:10px;">Connect GitHub Sync first (Settings → GitHub Sync).</div>' : !Pending.gid() ? '<button class="btn-p" id="pn-setup" style="margin-bottom:10px;">Turn on text auto-logging</button>' : `<div style="font-size:12px;color:var(--t2);margin-bottom:10px;">Auto-logging ID for setup: <code>${Pending.gid()}</code> <button id="pn-copy" style="border:none;background:none;color:var(--blue);font-weight:600;">Copy</button></div>`}
       ${rows || '<div style="text-align:center;color:var(--t2);padding:24px;">Nothing pending 🎉</div>'}</div>`;
     document.body.appendChild(ov);
@@ -1451,6 +1583,7 @@ const App = {
     });
     ov.querySelector('#pn-all').onclick = () => { let n=0; ov.querySelectorAll('.pn-row').forEach(r=>{ if(approve(r)) n++; }); this.toast(`✅ ${n} charge${n!==1?'s':''} logged`); };
     ov.querySelector('#pn-close').onclick = () => ov.remove();
+    ov.querySelector('#pn-help').onclick = () => { ov.remove(); this._openGuide('autolog'); };
     ov.addEventListener('click', e => { if (e.target===ov) ov.remove(); });
     const su = ov.querySelector('#pn-setup');
     if (su) su.onclick = async () => { try { await Pending.setup(); ov.remove(); this._openPending(); } catch(e) { this.toast(GH.friendly(e), 'error'); } };
@@ -2999,6 +3132,10 @@ const App = {
     main.innerHTML=`<div class="view">
       <div class="view-title">Settings</div>
 
+      <div class="group" style="margin-bottom:12px;">
+        <div class="set-item" id="guide-open" style="cursor:pointer;"><div class="set-icon" style="background:var(--blue);">📖</div><div style="flex:1;"><div class="set-name">Setup Guide &amp; Help</div><div style="font-size:12px;color:var(--t2);">Sync, auto-logging, statements — step by step</div></div></div>
+      </div>
+
       <div class="section-lbl">Appearance</div>
       <div class="group">
         <div class="set-item" id="s-theme">
@@ -3167,6 +3304,7 @@ const App = {
     document.getElementById('csv-file-input').onchange = e=>this._importCSV(e.target.files[0]);
     document.getElementById('imp-info').onclick = ()=>this._showCSVFormat();
     document.getElementById('pend-open').onclick = ()=>this._openPending();
+    document.getElementById('guide-open').onclick = ()=>this._openGuide();
     document.getElementById('recon-open').onclick = ()=>document.getElementById('recon-file').click();
     document.getElementById('recon-file').onchange = e=>{ this._reconcileCSV(e.target.files[0]); e.target.value=''; };
 
@@ -3494,6 +3632,7 @@ const App = {
           Spendly stores your data in a <strong>private GitHub Gist</strong> — a free, secret text snippet only you can see.
           Open the app on any device and it automatically merges changes. Nothing is ever public.
         </div>
+        <button id="gh-guide" style="margin-top:10px;padding:8px 14px;border-radius:10px;background:var(--blue);color:#fff;border:none;font-weight:700;font-size:13px;">📖 Step-by-step guide</button>
       </div>
 
       ${hasGist ? `
@@ -3544,6 +3683,7 @@ const App = {
     </div>`;
 
     document.getElementById('gh-back').onclick = () => this._buildSettings();
+    document.getElementById('gh-guide').onclick = () => this._openGuide('sync');
 
     if (hasGist) {
       const status = s => { const el = document.getElementById('gh-op-status'); if(el) el.innerHTML = s; };
@@ -3647,6 +3787,7 @@ const App = {
           <button id="ob-sample" style="width:100%;padding:13px;border-radius:var(--r);background:var(--bg);color:var(--t1);font-size:15px;font-weight:600;border:1px solid var(--border2);cursor:pointer;">📊 Load sample data to explore</button>
           <button id="ob-import" style="width:100%;padding:13px;border-radius:var(--r);background:var(--bg);color:var(--t1);font-size:15px;font-weight:600;border:1px solid var(--border2);cursor:pointer;">📥 Import my existing CSV</button>
         </div>` : ''}
+        ${step === 2 ? `<button id="ob-guide" style="margin-top:10px;width:100%;padding:13px;border-radius:var(--r);background:var(--bg);color:var(--blue);font-size:15px;font-weight:700;border:1px solid var(--border2);cursor:pointer;">🧭 Walk me through it</button>` : ''}
         ${step > 0 ? `<button id="ob-skip" style="margin-top:12px;background:none;border:none;color:var(--t3);font-size:14px;cursor:pointer;">Skip setup</button>` : ''}
       </div>`;
 
@@ -3659,7 +3800,9 @@ const App = {
         } else show();
       };
       const skipBtn = document.getElementById('ob-skip');
-      if (skipBtn) skipBtn.onclick = () => { DB.set('onboardingDone', true); this.renderView('dashboard'); };
+      if (skipBtn) skipBtn.onclick = () => { DB.set('onboardingDone', true); this.renderView('dashboard'); this.toast('Find the Setup Guide anytime in Settings 📖'); };
+      const obg = document.getElementById('ob-guide');
+      if (obg) obg.onclick = () => { DB.set('onboardingDone', true); this.renderView('dashboard'); this._openGuide('sync'); };
       const sampleBtn = document.getElementById('ob-sample');
       if (sampleBtn) sampleBtn.onclick = () => { this._loadSampleData(); DB.set('onboardingDone', true); this.renderView('dashboard'); this.toast('Sample data loaded — explore freely!'); };
       const importBtn = document.getElementById('ob-import');

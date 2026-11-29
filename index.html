@@ -848,7 +848,7 @@ export default {
 // ============================================================
 
 // ── Version ──────────────────────────────────────────────────
-const CURRENT_VERSION = '1.38.1';
+const CURRENT_VERSION = '1.38.2';
 
 // ── Theme — apply immediately to avoid flash of wrong theme ──
 (function() {
@@ -1445,7 +1445,10 @@ const App = {
         { t:'Turn on the inbox', b:'This creates a private inbox for pending charges in your GitHub.', acts:[A('Turn on pending inbox','setuppending')] },
         { t:'Create the free service', b:'1. Sign up at Cloudflare (free).<br>2. Go to <strong>Workers &amp; Pages → Create → Start with Hello World → Deploy</strong>.<br>3. Tap <strong>Edit code</strong>, delete everything, paste the code you copy below, and tap <strong>Deploy</strong>.<br>4. Note the web address ending in <code>.workers.dev</code>. You’ll need it in the last step.', acts:[A('Open Cloudflare ↗','cloudflare'),A('Copy service code','copyworker')] },
         { t:'Add three secret settings', b:'In your Worker: <strong>Settings → Variables and Secrets → Add</strong>. Choose type <strong>Secret</strong> and add each name below. Paste the value you copy, then <strong>Deploy</strong>.<br><br><code>GITHUB_TOKEN</code> your token<br><code>PENDING_GIST_ID</code> your inbox ID<br><code>SPENDLY_KEY</code> a private password for your phone', acts:[A('Copy GITHUB_TOKEN value','copytoken'),A('Copy PENDING_GIST_ID value','copyid'),A('Copy SPENDLY_KEY value','copykey')] },
-        { t:'Set up the iPhone Shortcut', b:'<strong>Shortcuts app → Automation → + → Message.</strong><br>• Message Contains: <code>Fidelity</code><br>• Choose <strong>Run Immediately</strong>.<br>• Add action <strong>Get Contents of URL</strong>:<br>&nbsp;&nbsp;– URL: your <code>.workers.dev</code> address<br>&nbsp;&nbsp;– Method: <strong>POST</strong><br>&nbsp;&nbsp;– Headers: <code>x-spendly-key</code> = your SPENDLY_KEY value<br>&nbsp;&nbsp;– Request Body: <strong>JSON</strong>. Add <code>text</code> = <strong>Shortcut Input</strong>, and <code>date</code> = <strong>Current Date</strong> formatted as <code>yyyy-MM-dd</code>.', acts:[A('Copy SPENDLY_KEY value','copykey')] },
+        { t:'Shortcut 1 of 3: Start it', b:`Open the <strong>Shortcuts</strong> app.<br>1. Tap <strong>Automation</strong> at the bottom, then <strong>+</strong> (top right), then <strong>Message</strong>.<br>2. Leave <strong>Sender</strong> empty.<br>3. <strong>Message Contains:</strong> <code>Fidelity</code><br>4. Tap <strong>Next</strong> (or <strong>Create New Shortcut</strong>).` },
+        { t:'Shortcut 2 of 3: Add 3 actions', b:`Add these <strong>in order</strong>:<br><strong>① Current Date</strong><br><strong>② Format Date</strong>: set Date Format to <strong>Custom</strong> and type <code>yyyy-MM-dd</code><br><strong>③ Get Contents of URL</strong>. Tap its small <strong>›</strong> to show options:<br>• <strong>URL:</strong> your full address, starting <code>https://</code> and ending <code>.workers.dev</code><br>• <strong>Method:</strong> change GET to <strong>POST</strong><br>• <strong>Headers → Add new header:</strong> key <code>x-spendly-key</code>, value = your SPENDLY_KEY (paste, no spaces)<br>• <strong>Request Body:</strong> <strong>JSON</strong>, then Add new field → <strong>Text</strong>:<br>&nbsp;&nbsp;– key <code>text</code>, tap value, choose variable <strong>Shortcut Input</strong><br>&nbsp;&nbsp;– key <code>date</code>, tap value, choose variable <strong>Formatted Date</strong> (don’t type it)`, acts:[A('Copy SPENDLY_KEY value','copykey')] },
+        { t:'Shortcut 3 of 3: Finish', b:`On the last screen choose <strong>Run Immediately</strong>. Turn <strong>Notify When Run</strong> <strong>on</strong> while testing so you see a banner each time it fires. Tap <strong>Done</strong>.` },
+        { t:'Test it from your Mac', b:`Don’t wait for a real charge. Tap below to copy a test command, paste it into <strong>Terminal</strong> on your Mac, and replace <code>YOUR-ADDRESS</code> with your workers.dev address.<br><br><strong>saved</strong> = everything works<br><strong>forbidden</strong> = key doesn’t match Cloudflare<br><strong>unparsed</strong> = text format not recognized<br><strong>github error</strong> = GITHUB_TOKEN or PENDING_GIST_ID is wrong<br><br>Then open Pending Charges to see it.`, acts:[A('Copy test command','copycurl'),A('Open Pending Charges','gopending')] },
         { t:'Try it', b:'After your next card charge, open <strong>Pending Charges</strong>. The charge appears with the payee and category filled in if Spendly recognizes the store. Tap ✓ to approve.<br><br>If nothing appears, check that your Shortcut ran and that the three secrets match.', acts:[A('Open Pending Charges','gopending')] },
       ]},
     { id:'statement', icon:'📄', title:'Check a card statement', sub:'2 minutes, any time',
@@ -1495,6 +1498,7 @@ const App = {
         else if (name==='copyworker') this._copy(document.getElementById('worker-src').textContent.trim(),'Service code copied ✓');
         else if (name==='copytoken') { const c = GH.creds(); c ? this._copy(c.token,'Token copied. Keep it private.') : this.toast('Connect GitHub first','error'); }
         else if (name==='copyid') { Pending.gid() ? this._copy(Pending.gid(),'Inbox ID copied ✓') : this.toast('Do “Turn on the inbox” first','error'); }
+        else if (name==='copycurl') this._copy(`curl -X POST https://YOUR-ADDRESS.workers.dev -H "x-spendly-key: ${this._workerKey()}" -H "Content-Type: application/json" -d '{"text":"Fidelity (R) Credit Card: Your card ending in 1234 was charged $5.00 at TEST SHOP. Msg&Data rates may apply. Reply STOP to cancel.","date":"${new Date().toISOString().slice(0,10)}"}'`,'Test command copied ✓');
         else if (name==='copykey') this._copy(this._workerKey(),'Private password copied ✓');
       } catch(e) { this.toast(GH.friendly(e),'error'); }
     };
@@ -1565,6 +1569,7 @@ const App = {
       ${!GH.creds() ? '<div style="font-size:13px;color:var(--t2);margin-bottom:10px;">Connect GitHub Sync first (Settings → GitHub Sync).</div>' : !Pending.gid() ? '<button class="btn-p" id="pn-setup" style="margin-bottom:10px;">Turn on text auto-logging</button>' : `<div style="font-size:12px;color:var(--t2);margin-bottom:10px;">Auto-logging ID for setup: <code>${Pending.gid()}</code> <button id="pn-copy" style="border:none;background:none;color:var(--blue);font-weight:600;">Copy</button></div>`}
       ${rows || '<div style="text-align:center;color:var(--t2);padding:24px;">Nothing pending 🎉</div>'}</div>`;
     document.body.appendChild(ov);
+    Pending.pull().then(n => { if (n && document.body.contains(ov)) { ov.remove(); this._openPending(); } }).catch(()=>{});
     const fillSub = row => { const c = cats.find(x=>x.name===row.querySelector('.pn-cat').value), sel = row.querySelector('.pn-sub');
       sel.innerHTML = '<option value="">Subcategory…</option>' + (c?c.subcategories:[]).map(x=>`<option ${x===row.dataset.sub?'selected':''}>${x}</option>`).join(''); };
     const approve = row => {

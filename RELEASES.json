@@ -1,4 +1,12 @@
 [
+{
+  "version": "1.38.2",
+  "date": "2026-11-28",
+  "url": "https://raw.githubusercontent.com/isaac-einstein36/spendly/main/index.html",
+  "notes": [
+    "Improved instructions to create shortcut for auto charge logging"
+ ]
+},
   {
   "version": "1.38.1",
   "date": "2026-11-28",

@@ -1,6 +1,15 @@
 [
 {
-  "version": "1.39.1",
+  "version": "1.40.0",
+  "date": "2026-12-01",
+  "url": "https://raw.githubusercontent.com/isaac-einstein36/spendly/main/index.html",
+  "notes": [
+    "Removed charge notification on settings tab",
+    "Improved parallel instances to reduce clashing"
+ ]
+},    
+{
+  "version": "1.39.0",
   "date": "2026-12-01",
   "url": "https://raw.githubusercontent.com/isaac-einstein36/spendly/main/index.html",
   "notes": [

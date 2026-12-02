@@ -1,5 +1,13 @@
 [
 {
+  "version": "1.39.1",
+  "date": "2026-12-01",
+  "url": "https://raw.githubusercontent.com/isaac-einstein36/spendly/main/index.html",
+  "notes": [
+    "Updates to pending charge notifications and editability"
+ ]
+},  
+{
   "version": "1.38.2",
   "date": "2026-11-28",
   "url": "https://raw.githubusercontent.com/isaac-einstein36/spendly/main/index.html",

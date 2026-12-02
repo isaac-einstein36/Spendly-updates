@@ -739,6 +739,10 @@ input,select,textarea{font-family:inherit}
 }
 .nav-badge.visible{display:block;}
 .nav-btn{position:relative;}
+.nav-count{position:absolute;top:2px;right:calc(50% - 22px);min-width:16px;height:16px;border-radius:8px;background:var(--red);color:#fff;font-size:10px;font-weight:700;line-height:16px;text-align:center;padding:0 4px;display:none;border:1.5px solid var(--surface);box-sizing:content-box;}
+.nav-count.visible{display:block;}
+#pending-banner{display:flex;align-items:center;gap:10px;margin:12px 16px 0;padding:12px 14px;border-radius:var(--r);background:rgba(255,149,0,.14);color:var(--t1);cursor:pointer;font-size:14px;font-weight:600;}
+#pending-banner span.go{margin-left:auto;color:var(--blue);font-weight:700;}
 </style>
 </head>
 <body>
@@ -781,6 +785,7 @@ input,select,textarea{font-family:inherit}
     </button>
     <button class="nav-btn" data-view="transactions">
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M9 5H7a2 2 0 00-2 2v12a2 2 0 002 2h10a2 2 0 002-2V7a2 2 0 00-2-2h-2M9 5a2 2 0 002 2h2a2 2 0 002-2M9 5a2 2 0 012-2h2a2 2 0 012 2"/></svg>
+      <span class="nav-count" id="charges-pend-badge"></span>
       <span>Charges</span>
     </button>
     <button class="nav-btn nav-fab" id="add-btn">
@@ -792,6 +797,7 @@ input,select,textarea{font-family:inherit}
     </button>
     <button class="nav-btn" data-view="settings-view">
       <span class="nav-badge" id="settings-update-badge"></span>
+      <span class="nav-count" id="settings-pend-badge"></span>
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 00.33 1.82l.06.06a2 2 0 010 2.83 2 2 0 01-2.83 0l-.06-.06a1.65 1.65 0 00-1.82-.33 1.65 1.65 0 00-1 1.51V21a2 2 0 01-4 0v-.09A1.65 1.65 0 009 19.4a1.65 1.65 0 00-1.82.33l-.06.06a2 2 0 01-2.83-2.83l.06-.06A1.65 1.65 0 004.68 15a1.65 1.65 0 00-1.51-1H3a2 2 0 010-4h.09A1.65 1.65 0 004.6 9a1.65 1.65 0 00-.33-1.82l-.06-.06a2 2 0 012.83-2.83l.06.06A1.65 1.65 0 009 4.68a1.65 1.65 0 001-1.51V3a2 2 0 014 0v.09a1.65 1.65 0 001 1.51 1.65 1.65 0 001.82-.33l.06-.06a2 2 0 012.83 2.83l-.06.06A1.65 1.65 0 0019.4 9a1.65 1.65 0 001.51 1H21a2 2 0 010 4h-.09a1.65 1.65 0 00-1.51 1z"/></svg>
       <span>Settings</span>
     </button>
@@ -848,7 +854,7 @@ export default {
 // ============================================================
 
 // ── Version ──────────────────────────────────────────────────
-const CURRENT_VERSION = '1.38.2';
+const CURRENT_VERSION = '1.39.0';
 
 // ── Theme — apply immediately to avoid flash of wrong theme ──
 (function() {
@@ -1099,7 +1105,7 @@ const Pending = {
       if (done[o.id]) { stale[name] = null; continue; }
       if (!have.has(o.id)) { list.push({ ...o, src:'text' }); n++; }
     }
-    DB.set('pending', list);
+    DB.set('pending', list); App._updatePendingUI();
     try { await this.del(stale); } catch {}
     return n;
   },
@@ -1450,6 +1456,7 @@ const App = {
         { t:'Shortcut 3 of 3: Finish', b:`On the last screen choose <strong>Run Immediately</strong>. Turn <strong>Notify When Run</strong> <strong>on</strong> while testing so you see a banner each time it fires. Tap <strong>Done</strong>.` },
         { t:'Test it from your Mac', b:`Don’t wait for a real charge. Tap below to copy a test command, paste it into <strong>Terminal</strong> on your Mac, and replace <code>YOUR-ADDRESS</code> with your workers.dev address.<br><br><strong>saved</strong> = everything works<br><strong>forbidden</strong> = key doesn’t match Cloudflare<br><strong>unparsed</strong> = text format not recognized<br><strong>github error</strong> = GITHUB_TOKEN or PENDING_GIST_ID is wrong<br><br>Then open Pending Charges to see it.`, acts:[A('Copy test command','copycurl'),A('Open Pending Charges','gopending')] },
         { t:'Try it', b:'After your next card charge, open <strong>Pending Charges</strong>. The charge appears with the payee and category filled in if Spendly recognizes the store. Tap ✓ to approve.<br><br>If nothing appears, check that your Shortcut ran and that the three secrets match.', acts:[A('Open Pending Charges','gopending')] },
+        { t:'If it doesn’t work', b:`<strong>Mac test says “forbidden”:</strong> the key in Cloudflare doesn’t match. Re-copy the key here, edit <code>SPENDLY_KEY</code> in Cloudflare, paste, and press <strong>Deploy</strong>.<br><br><strong>Phone says error -1009 (not connected):</strong> the Shortcut couldn’t get online.<br>1. Settings → Cellular → scroll to <strong>Shortcuts</strong> → on<br>2. Turn off Low Data Mode and Low Power Mode<br>3. Turn off any VPN<br>4. Add a <strong>Wait 3 seconds</strong> action at the very top of the Shortcut<br><br><strong>No banner at all:</strong> check Messages → Filters isn’t hiding the sender, and that Message Contains is exactly <code>Fidelity</code>.<br><br><strong>Banner OK but nothing in Pending:</strong> the Gist ID in Cloudflare must match the one in Pending Charges.` },
       ]},
     { id:'statement', icon:'📄', title:'Check a card statement', sub:'2 minutes, any time',
       steps:[
@@ -1499,7 +1506,7 @@ const App = {
         else if (name==='copytoken') { const c = GH.creds(); c ? this._copy(c.token,'Token copied. Keep it private.') : this.toast('Connect GitHub first','error'); }
         else if (name==='copyid') { Pending.gid() ? this._copy(Pending.gid(),'Inbox ID copied ✓') : this.toast('Do “Turn on the inbox” first','error'); }
         else if (name==='copycurl') this._copy(`curl -X POST https://YOUR-ADDRESS.workers.dev -H "x-spendly-key: ${this._workerKey()}" -H "Content-Type: application/json" -d '{"text":"Fidelity (R) Credit Card: Your card ending in 1234 was charged $5.00 at TEST SHOP. Msg&Data rates may apply. Reply STOP to cancel.","date":"${new Date().toISOString().slice(0,10)}"}'`,'Test command copied ✓');
-        else if (name==='copykey') this._copy(this._workerKey(),'Private password copied ✓');
+        else if (name==='copykey') { const k=this._workerKey(); this._copy(k,'Key copied ✓ (ends …'+k.slice(-4)+')'); }
       } catch(e) { this.toast(GH.friendly(e),'error'); }
     };
     const run = (g, i) => {
@@ -1530,9 +1537,11 @@ const App = {
     if (!m.length) return null;
     const top = (arr, f) => { const c={}; arr.forEach(t=>{const v=f(t)||''; c[v]=(c[v]||0)+1;}); const e=Object.entries(c).sort((a,b)=>b[1]-a[1])[0]; return {v:e[0], n:e[1]}; };
     const c = top(m, t=>t.category);
-    if (c.n/m.length < 0.8) return null;           // mixed payee (e.g. Costco) → no auto-fill
+    const pmOnly = () => { const q = top(m, t=>t.payment_method); return (q.v && q.n/m.length>=0.8) ? { category:'', subcategory:'', payment_method:q.v } : null; };
+    if (c.n/m.length < 0.8) return pmOnly();           // mixed payee (e.g. Costco) → category left blank
     const inCat = m.filter(t=>t.category===c.v), s = top(inCat, t=>t.subcategory);
-    return { category:c.v, subcategory: s.n/inCat.length>=0.8 ? s.v : '' };
+    const pm = top(m, t=>t.payment_method);
+    return { category:c.v, subcategory: s.n/inCat.length>=0.8 ? s.v : '', payment_method: (pm.v && pm.n/m.length>=0.8) ? pm.v : '' };
   },
   _cleanDesc(s) { return (s||'').toUpperCase().replace(/[#*]\S*/g,' ').replace(/\d[\d-]*/g,' ').replace(/\s+[A-Z]{2}\s*$/,' ').replace(/\s+/g,' ').trim(); },
   _resolvePayee(raw) {
@@ -1554,8 +1563,8 @@ const App = {
     const ov = document.createElement('div'); ov.className = 'quick-add-overlay';
     const rows = list.map(p => {
       const payee = p.payee || this._resolvePayee(p.raw), sg = this._payeeSuggest(payee) || {category:'',subcategory:''};
-      return `<div class="pn-row" data-id="${p.id}" data-sub="${esc(sg.subcategory)}" style="background:var(--bg);border-radius:var(--r);padding:10px;margin-bottom:8px;">
-        <div style="display:flex;justify-content:space-between;font-size:13px;color:var(--t2);margin-bottom:6px;"><span>${p.date} · ${p.src==='statement'?'📄 statement':'💬 text'}</span><b style="color:var(--t1);font-size:15px;">${this._$(p.amount)}</b></div>
+      return `<div class="pn-row" data-id="${p.id}" data-sub="${esc(sg.subcategory)}" data-pm="${sg.payment_method || DB.get('defaultPaymentMethod','')}" style="background:var(--bg);border-radius:var(--r);padding:10px;margin-bottom:8px;">
+        <div style="display:flex;justify-content:space-between;font-size:13px;color:var(--t2);margin-bottom:6px;"><span>${p.date} · ${p.src==='statement'?'📄 statement':'💬 text'}</span><span><b style="color:var(--t1);font-size:15px;">${this._$(p.amount)}</b> <button class="pn-edit" style="border:none;background:none;color:var(--blue);font-weight:700;font-size:13px;">✏️ Edit</button></span></div>
         <input class="fi pn-payee" value="${esc(payee)}" style="margin-bottom:6px;">
         <div style="display:flex;gap:6px;">
           <select class="fs pn-cat" style="flex:1"><option value="">Category…</option>${cats.map(c=>`<option ${c.name===sg.category?'selected':''}>${c.name}</option>`).join('')}</select>
@@ -1576,13 +1585,29 @@ const App = {
       const id = row.dataset.id, p = DB.get('pending', []).find(x=>x.id===id), cat = row.querySelector('.pn-cat').value;
       if (!p || !cat) return false;
       const payee = row.querySelector('.pn-payee').value.trim(), sub = row.querySelector('.pn-sub').value;
-      this.addTx({ amount:p.amount, date:p.date, payee, category:cat, subcategory:sub, note:'' });
+      this.addTx({ amount:p.amount, date:p.date, payee, category:cat, subcategory:sub, note:'', payment_method: row.dataset.pm || undefined });
       const al = DB.get('payeeAliases', {}); al[this._cleanDesc(p.raw)] = payee; DB.set('payeeAliases', al);
       this._dropPending(id); row.remove(); return true;
     };
     ov.querySelectorAll('.pn-row').forEach(row => {
       fillSub(row);
       row.querySelector('.pn-cat').onchange = () => { row.dataset.sub=''; fillSub(row); };
+      row.querySelector('.pn-edit').onclick = () => {
+        const p = DB.get('pending', []).find(x=>x.id===row.dataset.id); if (!p) return;
+        const data = { amount:p.amount, date:p.date, payee:row.querySelector('.pn-payee').value.trim(), category:row.querySelector('.pn-cat').value, subcategory:row.querySelector('.pn-sub').value, payment_method:row.dataset.pm || '' };
+        ov.remove(); this._openTxSheet(data, true);
+        const save = document.querySelector('#ts-save'); if (!save) return;
+        const orig = save.onclick;
+        save.onclick = () => {
+          const n0 = this.txs().length, payee = (document.querySelector('#ts-payee')?.value || '').trim();
+          orig.call(save);
+          if (this.txs().length > n0) {
+            const al = DB.get('payeeAliases', {}); if (payee) { al[this._cleanDesc(p.raw)] = payee; DB.set('payeeAliases', al); }
+            this._dropPending(p.id);
+            setTimeout(() => { if (DB.get('pending', []).length) this._openPending(); }, 250);
+          }
+        };
+      };
       row.querySelector('.pn-ok').onclick = () => { if (!approve(row)) this.toast('Pick a category first','error'); };
       row.querySelector('.pn-x').onclick = () => { this._dropPending(row.dataset.id); row.remove(); };
     });
@@ -1595,10 +1620,22 @@ const App = {
     const cp = ov.querySelector('#pn-copy');
     if (cp) cp.onclick = async () => { try { await navigator.clipboard.writeText(Pending.gid()); this.toast('Copied ✓'); } catch {} };
   },
+  _pendingCount() { return DB.get('pending', []).length; },
+  _updatePendingUI() {
+    const n = this._pendingCount();
+    ['settings-pend-badge','charges-pend-badge'].forEach(id => { const el = document.getElementById(id); if (!el) return; el.textContent = n > 99 ? '99+' : n; el.classList.toggle('visible', n > 0); });
+    document.getElementById('pending-banner')?.remove();
+    if (n > 0 && ['dashboard','transactions'].includes(this.s.view)) {
+      const root = document.querySelector('#main .view') || document.getElementById('main');
+      root.insertAdjacentHTML('afterbegin', `<div id="pending-banner">📥 <span>${n} pending charge${n>1?'s':''} to review</span><span class="go">Review ›</span></div>`);
+      document.getElementById('pending-banner').onclick = () => this._openPending();
+    }
+  },
   _dropPending(id) {
     DB.set('pending', DB.get('pending', []).filter(x=>x.id!==id));
     const d = DB.get('pendingDone', {}); d[id] = new Date().toISOString(); DB.set('pendingDone', d);
     Pending.del({ [`pending_${id}.json`]: null }).catch(()=>{});
+    this._updatePendingUI();
   },
 
   // ── Statement reconciliation (Fidelity CSV) ──────────────────
@@ -1624,7 +1661,7 @@ const App = {
         if (done[id] || pend.some(p=>p.id===id)) return;
         pend.push({ id, amount:amt, date, raw:name, src:'statement' }); added++;
       });
-      DB.set('pending', pend);
+      DB.set('pending', pend); this._updatePendingUI();
       this.toast(`${matched} matched · ${added} missing → Pending`);
       if (added) this._openPending();
     };
@@ -2749,7 +2786,7 @@ const App = {
     main.innerHTML = `<div class="view">
       <div style="display:flex;align-items:center;justify-content:space-between;padding:20px 16px 0;">
         <div class="view-title" style="padding:0;">Charges</div>
-        <button class="yr-pill" id="tx-yr-btn">${this.s.txYear} ▾</button>
+        <div style="display:flex;gap:8px;"><button class="yr-pill" id="tx-pend-btn">📥 Pending${this._pendingCount()?` (${this._pendingCount()})`:''}</button><button class="yr-pill" id="tx-yr-btn">${this.s.txYear} ▾</button></div>
       </div>
       <div class="search-wrap">
         <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="8"/><path d="M21 21l-4.35-4.35"/></svg>
@@ -2772,6 +2809,7 @@ const App = {
     </div>`;
 
     document.getElementById('tx-yr-btn').onclick = () => this._openYearPicker('tx');
+    document.getElementById('tx-pend-btn').onclick = () => this._openPending();
     document.getElementById('tx-search').addEventListener('input', e => {
       this.s.txSearch = e.target.value; this._renderTxList();
     });
@@ -4649,9 +4687,12 @@ const App = {
     // Auto-fill category from payee history (only if user hasn't picked one)
     let catTouched = !isNew;
     ov.addEventListener('change', e => { if (e.isTrusted && e.target.closest && e.target.closest('#ts-budget-cats')) catTouched = true; });
+    const pmSel = ov.querySelector('#ts-payment'); let pmTouched = !isNew;
+    if (pmSel) pmSel.addEventListener('change', e => { if (e.isTrusted) pmTouched = true; });
     const autofill = () => {
-      if (catTouched) return;
       const sg = this._payeeSuggest(payeeInp.value); if (!sg) return;
+      if (sg.payment_method && pmSel && !pmTouched && [...pmSel.options].some(o=>o.value===sg.payment_method)) pmSel.value = sg.payment_method;
+      if (catTouched || !sg.category) return;
       ov.querySelectorAll('.plan-cat-sel').forEach(sel => {
         if (![...sel.options].some(o=>o.value===sg.category)) return;
         sel.value = sg.category; const r = sel.dataset.plan;
@@ -5393,6 +5434,8 @@ const App = {
 
 document.addEventListener('DOMContentLoaded', () => {
   App.init();
+  ['_buildDashboard','_buildTransactions'].forEach(n => { const f = App[n]; App[n] = function(...a) { const r = f.apply(this, a); this._updatePendingUI(); return r; }; });
+  App._updatePendingUI();
   setTimeout(() => App._pendingPull(true), 1500);
   document.addEventListener('visibilitychange', () => { if (!document.hidden) App._pendingPull(true); });
 });

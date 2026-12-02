@@ -797,7 +797,6 @@ input,select,textarea{font-family:inherit}
     </button>
     <button class="nav-btn" data-view="settings-view">
       <span class="nav-badge" id="settings-update-badge"></span>
-      <span class="nav-count" id="settings-pend-badge"></span>
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 00.33 1.82l.06.06a2 2 0 010 2.83 2 2 0 01-2.83 0l-.06-.06a1.65 1.65 0 00-1.82-.33 1.65 1.65 0 00-1 1.51V21a2 2 0 01-4 0v-.09A1.65 1.65 0 009 19.4a1.65 1.65 0 00-1.82.33l-.06.06a2 2 0 01-2.83-2.83l.06-.06A1.65 1.65 0 004.68 15a1.65 1.65 0 00-1.51-1H3a2 2 0 010-4h.09A1.65 1.65 0 004.6 9a1.65 1.65 0 00-.33-1.82l-.06-.06a2 2 0 012.83-2.83l.06.06A1.65 1.65 0 009 4.68a1.65 1.65 0 001-1.51V3a2 2 0 014 0v.09a1.65 1.65 0 001 1.51 1.65 1.65 0 001.82-.33l.06-.06a2 2 0 012.83 2.83l-.06.06A1.65 1.65 0 0019.4 9a1.65 1.65 0 001.51 1H21a2 2 0 010 4h-.09a1.65 1.65 0 00-1.51 1z"/></svg>
       <span>Settings</span>
     </button>
@@ -854,7 +853,7 @@ export default {
 // ============================================================
 
 // ── Version ──────────────────────────────────────────────────
-const CURRENT_VERSION = '1.39.0';
+const CURRENT_VERSION = '1.40.0';
 
 // ── Theme — apply immediately to avoid flash of wrong theme ──
 (function() {
@@ -895,6 +894,7 @@ const GH = {
     return {
       _v: 3,
       _saved: new Date().toISOString(),
+      _settingsMod: DB.get('settingsMod', ''),
       txs:       DB.get('txs', []),
       deletedIds: DB.get('deletedIds', {}),
       cats:      DB.get('cats', DEFAULT_CATS),
@@ -954,6 +954,7 @@ const GH = {
       }),
     });
     if (!res.ok) throw new Error(`GitHub ${res.status}: ${await res.text()}`);
+    this._etag = res.headers.get('ETag');
     DB.set('lastGhSync', new Date().toISOString());
   },
 
@@ -973,59 +974,56 @@ const GH = {
     DB.set('lastGhSync', new Date().toISOString());
   },
 
-  // Merge pull then push — respects deletions from both devices
-  async sync() {
+  _etag: null,
+  _sig(arr) { return JSON.stringify([...arr].sort((x,y)=>x.id<y.id?-1:1)); },
+
+  // Merge remote into local, push only if remote is missing something.
+  // force=false makes a cheap conditional request (304 = nothing new).
+  // Returns { changed } — true when remote data changed this device.
+  async sync(force = true) {
     const c = this.creds();
     if (!c || !c.gistId) throw new Error('GitHub not configured');
-
-    // 1. Fetch remote
-    const res = await fetch(`https://api.github.com/gists/${c.gistId}`, {
-      headers: this._headers(c.token),
-    });
+    const h = { ...this._headers(c.token) };
+    if (!force && this._etag) h['If-None-Match'] = this._etag;
+    const res = await fetch(`https://api.github.com/gists/${c.gistId}`, { headers: h, cache: 'no-store' });
+    if (res.status === 304) return { changed: false };
     if (!res.ok) throw new Error(`GitHub ${res.status}: ${await res.text()}`);
+    this._etag = res.headers.get('ETag');
     const gist = await res.json();
     const raw  = gist.files?.['spendly-data.json']?.content;
-    if (!raw) { await this.push(); return; } // first sync, just push
+    if (!raw) { await this.push(); return { changed: false }; } // first sync
 
     const remote = JSON.parse(raw);
-    const localSaved  = DB.get('lastGhSync', null);
-    const remoteSaved = remote._saved || null;
 
-    // Merge deletion tombstones from both sides
-    // { id: ISO timestamp } — union of all known deletions
-    const localDeleted  = DB.get('deletedIds', {});
-    const remoteDeleted = remote.deletedIds || {};
-    const mergedDeleted = { ...remoteDeleted };
-    // Keep the most recent timestamp for each id
-    Object.entries(localDeleted).forEach(([id, ts]) => {
-      if (!mergedDeleted[id] || ts > mergedDeleted[id]) {
-        mergedDeleted[id] = ts;
-      }
-    });
+    // Deletions: union, newest timestamp wins
+    const mergedDeleted = { ...(remote.deletedIds || {}) };
+    Object.entries(DB.get('deletedIds', {})).forEach(([id, ts]) => { if (!mergedDeleted[id] || ts > mergedDeleted[id]) mergedDeleted[id] = ts; });
     DB.set('deletedIds', mergedDeleted);
 
-    // Merge transactions: union of both sides, minus anything in mergedDeleted
-    const localTxs  = DB.get('txs', []);
-    const remoteTxs = remote.txs || [];
-    const allById   = new Map();
-    // Remote first, then local overwrites (local is newer)
-    remoteTxs.forEach(t => allById.set(t.id, t));
-    localTxs.forEach(t  => allById.set(t.id, t));
-    // Remove any id that appears in mergedDeleted
-    const merged = [...allById.values()].filter(t => !mergedDeleted[t.id]);
+    // Transactions: per-charge, most recently edited copy wins (local wins ties)
+    const localTxs = DB.get('txs', []), remoteTxs = remote.txs || [];
+    const byId = new Map();
+    remoteTxs.forEach(t => byId.set(t.id, t));
+    localTxs.forEach(t => { const r = byId.get(t.id); byId.set(t.id, (!r || (t._mod || '') >= (r._mod || '')) ? t : r); });
+    const merged = [...byId.values()].filter(t => !mergedDeleted[t.id]);
+    const changedLocal = this._sig(merged) !== this._sig(localTxs);
+    const needPush     = this._sig(merged) !== this._sig(remoteTxs) || JSON.stringify(mergedDeleted) !== JSON.stringify(remote.deletedIds || {});
+    let settingsChanged = false, settingsPush = false;
     DB.set('txs', merged);
 
-    // Settings: remote wins if it was saved more recently than our last sync
-    const remoteIsNewer = remoteSaved && (!localSaved || new Date(remoteSaved) > new Date(localSaved));
-    if (remoteIsNewer) {
-      if (remote.cats)           DB.set('cats',           remote.cats);
-      if (remote.budgets)        DB.set('budgets',        remote.budgets);
-      if (remote.recurring)      DB.set('recurring',      remote.recurring);
-      if (remote.rollover)       DB.set('rollover',       remote.rollover);
-      if (remote.paymentMethods) DB.set('paymentMethods', remote.paymentMethods);
-    }
+    // Settings: newest edit wins (falls back to save time for older data)
+    const rMod = remote._settingsMod || '', lMod = DB.get('settingsMod', '');
+    const oldLogic = remote._saved && (!DB.get('lastGhSync', null) || new Date(remote._saved) > new Date(DB.get('lastGhSync')));
+    const remoteWins = rMod ? rMod > lMod : oldLogic;
+    if (remoteWins) {
+      const keys = [['cats','cats'],['budgets','budgets'],['recurring','recurring'],['rollover','rollover'],['paymentMethods','paymentMethods'],['budgetPlans','budgetPlans']];
+      keys.forEach(([k, rk]) => { if (remote[rk] !== undefined && JSON.stringify(DB.get(k, null)) !== JSON.stringify(remote[rk])) { DB.set(k, remote[rk]); settingsChanged = true; } });
+      if (rMod) DB.set('settingsMod', rMod);
+    } else if (lMod > rMod) settingsPush = true;
 
-    await this.push();
+    if (needPush || settingsPush) await this.push();
+    else DB.set('lastGhSync', new Date().toISOString());
+    return { changed: changedLocal || settingsChanged };
   },
 
   // Find an existing gist in this account by predicate (newest first)
@@ -1105,6 +1103,9 @@ const Pending = {
       if (done[o.id]) { stale[name] = null; continue; }
       if (!have.has(o.id)) { list.push({ ...o, src:'text' }); n++; }
     }
+    const remoteIds = new Set(Object.entries(gist.files || {}).filter(([k]) => k.startsWith('pending_')).map(([k]) => k.slice(8, -5)));
+    const kept = list.filter(x => x.src !== 'text' || remoteIds.has(x.id));
+    list.length = 0; list.push(...kept);
     DB.set('pending', list); App._updatePendingUI();
     try { await this.del(stale); } catch {}
     return n;
@@ -1371,7 +1372,7 @@ const App = {
     }];
   },
 
-  saveBudgetPlans(v) { DB.set('budgetPlans', v); this._scheduleSync(); },
+  saveBudgetPlans(v) { this._touchSettings(); DB.set('budgetPlans', v); this._scheduleSync(); },
 
   // Get the active plan (or null for "All")
   activePlan() {
@@ -1394,12 +1395,17 @@ const App = {
     return (this.budgets()[catName] || 0);
   },
 
-  saveCats(v)      { DB.set('cats', v);      this._scheduleSync(); },
-  saveBudgets(v)   { DB.set('budgets', v);   this._scheduleSync(); },
-  saveTxs(v)       { DB.set('txs', v);       this._scheduleSync(); this._triggerUpdateCheck(); },
-  saveRecurring(v) { DB.set('recurring', v); this._scheduleSync(); },
+  saveCats(v)      { this._touchSettings(); DB.set('cats', v);      this._scheduleSync(); },
+  saveBudgets(v)   { this._touchSettings(); DB.set('budgets', v);   this._scheduleSync(); },
+  saveTxs(v)       {
+    const prev = new Map(DB.get('txs', []).map(t => [t.id, t])), now = new Date().toISOString();
+    v.forEach(t => { const o = prev.get(t.id);
+      if (!o) { if (!t._mod) t._mod = now; }
+      else { const { _mod:a, ...x } = o, { _mod:b, ...y } = t; if (JSON.stringify(x) !== JSON.stringify(y)) t._mod = now; } });
+    DB.set('txs', v);       this._scheduleSync(); this._triggerUpdateCheck(); },
+  saveRecurring(v) { this._touchSettings(); DB.set('recurring', v); this._scheduleSync(); },
   paymentMethods() { return DB.get('paymentMethods', DEFAULT_PAYMENT_METHODS); },
-  savePaymentMethods(v) { DB.set('paymentMethods', v); this._scheduleSync(); },
+  savePaymentMethods(v) { this._touchSettings(); DB.set('paymentMethods', v); this._scheduleSync(); },
 
   // Check for updates (debounced — at most once per session after first check)
   _updateCheckDone: false,
@@ -1623,7 +1629,7 @@ const App = {
   _pendingCount() { return DB.get('pending', []).length; },
   _updatePendingUI() {
     const n = this._pendingCount();
-    ['settings-pend-badge','charges-pend-badge'].forEach(id => { const el = document.getElementById(id); if (!el) return; el.textContent = n > 99 ? '99+' : n; el.classList.toggle('visible', n > 0); });
+    ['charges-pend-badge'].forEach(id => { const el = document.getElementById(id); if (!el) return; el.textContent = n > 99 ? '99+' : n; el.classList.toggle('visible', n > 0); });
     document.getElementById('pending-banner')?.remove();
     if (n > 0 && ['dashboard','transactions'].includes(this.s.view)) {
       const root = document.querySelector('#main .view') || document.getElementById('main');
@@ -1858,21 +1864,52 @@ const App = {
 
   // ── GitHub sync helpers ──────────────────────────────────────
   _syncTimer: null,
+  _touchSettings() { DB.set('settingsMod', new Date().toISOString()); },
 
   _scheduleSync() {
-    // Debounce: push 3s after last write
+    // Debounce: sync (merge, then push) 2s after last write
+    this._dirty = true;
     clearTimeout(this._syncTimer);
-    this._syncTimer = setTimeout(async () => {
-      if (!GH.creds()?.gistId) return;
-      this._setSyncState('loading');
-      try {
-        await GH.push();
-        this._setSyncState('ok');
-      } catch(e) {
-        this._setSyncState('error');
-        console.warn('Auto-push failed:', e.message);
-      }
-    }, 3000);
+    this._syncTimer = setTimeout(() => this._syncTick(true), 2000);
+  },
+
+  // One sync pass. Never overlaps; re-runs once if asked while busy.
+  async _syncTick(force) {
+    if (!GH.creds()?.gistId) return;
+    if (this._syncBusy) { this._syncAgain = this._syncAgain || !!force; return; }
+    this._syncBusy = true;
+    try {
+      const r = await GH.sync(!!force || this._dirty);
+      this._dirty = false;
+      this._setSyncState('ok');
+      if (r.changed) this._pendingRefresh = true;
+    } catch(e) {
+      this._setSyncState('error');
+      console.warn('Sync failed:', e.message);
+    } finally {
+      this._syncBusy = false;
+      if (this._syncAgain) { const f = this._syncAgain; this._syncAgain = false; setTimeout(() => this._syncTick(f), 200); }
+    }
+    this._maybeRefresh();
+  },
+
+  // Redraw after remote changes, but never while a sheet is open or inside a settings sub-screen
+  _maybeRefresh() {
+    if (!this._pendingRefresh) return;
+    if (document.querySelector('.quick-add-overlay, .overlay, #ts-save')) return;
+    if (!['dashboard','transactions','calendar'].includes(this.s.view)) { this._pendingRefresh = false; return; }
+    this._pendingRefresh = false;
+    const main = document.getElementById('main'), top = main.scrollTop, wy = window.scrollY;
+    this.renderView(this.s.view);
+    main.scrollTop = top; window.scrollTo(0, wy);
+  },
+
+  _startLiveSync() {
+    const go = f => { if (!document.hidden) { this._syncTick(f); if (Pending.gid()) this._pendingPull(true); this._maybeRefresh(); } };
+    setInterval(() => go(false), 15000);
+    document.addEventListener('visibilitychange', () => go(false));
+    window.addEventListener('focus', () => go(false));
+    window.addEventListener('online', () => go(true));
   },
 
   _setSyncState(state) {
@@ -5436,6 +5473,7 @@ document.addEventListener('DOMContentLoaded', () => {
   App.init();
   ['_buildDashboard','_buildTransactions'].forEach(n => { const f = App[n]; App[n] = function(...a) { const r = f.apply(this, a); this._updatePendingUI(); return r; }; });
   App._updatePendingUI();
+  App._startLiveSync();
   setTimeout(() => App._pendingPull(true), 1500);
   document.addEventListener('visibilitychange', () => { if (!document.hidden) App._pendingPull(true); });
 });

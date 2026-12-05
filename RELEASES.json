@@ -1,5 +1,14 @@
 [
 {
+  "version": "1.41.0",
+  "date": "2026-12-05",
+  "url": "https://raw.githubusercontent.com/isaac-einstein36/spendly/main/index.html",
+  "notes": [
+    "Made csv reading more robust and customizable",
+    "Allows text reading to be customized to each user"
+  ]
+},    
+{
   "version": "1.40.0",
   "date": "2026-12-01",
   "url": "https://raw.githubusercontent.com/isaac-einstein36/spendly/main/index.html",

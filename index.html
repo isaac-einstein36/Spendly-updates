@@ -808,40 +808,22 @@ input,select,textarea{font-family:inherit}
 
 <!-- Update banner (injected by JS when update available) -->
 <div id="update-banner" style="display:none;"></div>
-<script type="text/plain" id="worker-src">// Cloudflare Worker: receives Fidelity texts from an iPhone Shortcut,
-// writes one pending_<id>.json file per charge into a private Gist.
-// Secrets (Worker → Settings → Variables, type "Secret"):
-//   GITHUB_TOKEN, PENDING_GIST_ID, SPENDLY_KEY
+<script type="text/plain" id="worker-src">// Cloudflare Worker v2: receives a charge text from an iPhone Shortcut and saves it
+// as pending_<id>.json in a private Gist. Spendly reads the text itself, so any bank works.
+// Secrets: GITHUB_TOKEN, PENDING_GIST_ID, SPENDLY_KEY
 export default {
   async fetch(req, env) {
     if (req.method !== 'POST') return new Response('ok');
     if (req.headers.get('x-spendly-key') !== env.SPENDLY_KEY) return new Response('forbidden', { status: 403 });
-
     const { text = '', date = '' } = await req.json().catch(() => ({}));
-    const m = text.match(/charged \$([\d,]+\.\d{2}) at (.+?)\. Msg&Data/i) ||
-              text.match(/transaction of \$([\d,]+\.\d{2}) at (.+?) was made/i);
-    if (!m) return new Response('unparsed', { status: 422 });
-
-    const amount = parseFloat(m[1].replace(/,/g, '')), raw = m[2].trim();
-    const gh = { Authorization: `Bearer ${env.GITHUB_TOKEN}`, 'User-Agent': 'spendly-worker', 'Content-Type': 'application/json' };
-    const url = `https://api.github.com/gists/${env.PENDING_GIST_ID}`;
-
-    // Card-not-present charges send two texts: skip a repeat within 15 min
-    const gist = await (await fetch(url, { headers: gh })).json();
-    const now = Date.now();
-    for (const [name, f] of Object.entries(gist.files || {})) {
-      if (!name.startsWith('pending_')) continue;
-      try {
-        const o = JSON.parse(f.content);
-        if (o.amount === amount && o.raw.toLowerCase() === raw.toLowerCase() && now - o.received < 15 * 60e3)
-          return new Response('duplicate');
-      } catch {}
-    }
-
+    if (!text.trim()) return new Response('empty', { status: 400 });
     const id = crypto.randomUUID();
-    const item = { id, amount, raw, date: date || new Date().toISOString().slice(0, 10), received: now };
-    const r = await fetch(url, { method: 'PATCH', headers: gh,
-      body: JSON.stringify({ files: { [`pending_${id}.json`]: { content: JSON.stringify(item) } } }) });
+    const item = { id, text, date: date || new Date().toISOString().slice(0, 10), received: Date.now() };
+    const r = await fetch(`https://api.github.com/gists/${env.PENDING_GIST_ID}`, {
+      method: 'PATCH',
+      headers: { Authorization: `Bearer ${env.GITHUB_TOKEN}`, 'User-Agent': 'spendly-worker', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ files: { [`pending_${id}.json`]: { content: JSON.stringify(item) } } }),
+    });
     return new Response(r.ok ? 'saved' : 'github error', { status: r.ok ? 200 : 502 });
   },
 };
@@ -853,7 +835,7 @@ export default {
 // ============================================================
 
 // ── Version ──────────────────────────────────────────────────
-const CURRENT_VERSION = '1.40.0';
+const CURRENT_VERSION = '1.41.0';
 
 // ── Theme — apply immediately to avoid flash of wrong theme ──
 (function() {
@@ -895,6 +877,7 @@ const GH = {
       _v: 3,
       _saved: new Date().toISOString(),
       _settingsMod: DB.get('settingsMod', ''),
+      lastReconcile: DB.get('lastReconcile', null),
       txs:       DB.get('txs', []),
       deletedIds: DB.get('deletedIds', {}),
       cats:      DB.get('cats', DEFAULT_CATS),
@@ -1021,6 +1004,8 @@ const GH = {
       if (rMod) DB.set('settingsMod', rMod);
     } else if (lMod > rMod) settingsPush = true;
 
+    const lr = DB.get('lastReconcile', null), rr = remote.lastReconcile || null;
+    if (rr && (!lr || rr.at > lr.at)) DB.set('lastReconcile', rr); else if (lr && (!rr || lr.at > rr.at)) settingsPush = true;
     if (needPush || settingsPush) await this.push();
     else DB.set('lastGhSync', new Date().toISOString());
     return { changed: changedLocal || settingsChanged };
@@ -1072,6 +1057,14 @@ const GH = {
   },
 };
 
+// Built-in charge-text formats (named groups: amt, m). User-learned formats are tried first.
+const DEFAULT_TEXT_PATTERNS = [
+  String.raw`charged \$(?<amt>[\d,]+\.\d{2}) at (?<m>.+?)\. Msg&Data`,
+  String.raw`transaction of \$(?<amt>[\d,]+\.\d{2}) at (?<m>.+?) was made`,
+  String.raw`\$(?<amt>[\d,]+\.\d{2}) (?:at|@|from|with|to) (?<m>[^\n]+?)(?:\s+(?:on|was|has|using|with|for)\b|[.!]\s|[.!]?$)`,
+  String.raw`(?:at|@) (?<m>[^\n$]+?)\s+(?:for|of|:)\s*\$(?<amt>[\d,]+\.\d{2})`,
+];
+
 // ── Pending charges (private Gist inbox) ──────────────────────
 const Pending = {
   gid() { return DB.get('gh_pending_gist_id', null); },
@@ -1101,7 +1094,18 @@ const Pending = {
       if (!name.startsWith('pending_')) continue;
       let o; try { o = JSON.parse(f.content); } catch { continue; }
       if (done[o.id]) { stale[name] = null; continue; }
-      if (!have.has(o.id)) { list.push({ ...o, src:'text' }); n++; }
+      if (have.has(o.id)) continue;
+      let it = { ...o, src:'text' };
+      if (o.amount === undefined && o.text) {
+        const q = App._parseText(o.text);
+        it = q ? { ...it, amount:q.amount, raw:q.raw } : { ...it, amount:null, raw:o.text, unparsed:true };
+      }
+      if (o.text) it.text = o.text;
+      const key = x => `${x.amount}|${String(x.raw||'').toLowerCase()}`;
+      if (it.amount != null && list.some(x => x.amount != null && key(x) === key(it) && Math.abs((x.received||0) - (it.received||0)) < 15*60e3)) {
+        stale[name] = null; done[it.id] = new Date().toISOString(); DB.set('pendingDone', done); continue;   // duplicate text (card-not-present sends two)
+      }
+      list.push(it); have.add(it.id); n++;
     }
     const remoteIds = new Set(Object.entries(gist.files || {}).filter(([k]) => k.startsWith('pending_')).map(([k]) => k.slice(8, -5)));
     const kept = list.filter(x => x.src !== 'text' || remoteIds.has(x.id));
@@ -1457,16 +1461,17 @@ const App = {
         { t:'Turn on the inbox', b:'This creates a private inbox for pending charges in your GitHub.', acts:[A('Turn on pending inbox','setuppending')] },
         { t:'Create the free service', b:'1. Sign up at Cloudflare (free).<br>2. Go to <strong>Workers &amp; Pages → Create → Start with Hello World → Deploy</strong>.<br>3. Tap <strong>Edit code</strong>, delete everything, paste the code you copy below, and tap <strong>Deploy</strong>.<br>4. Note the web address ending in <code>.workers.dev</code>. You’ll need it in the last step.', acts:[A('Open Cloudflare ↗','cloudflare'),A('Copy service code','copyworker')] },
         { t:'Add three secret settings', b:'In your Worker: <strong>Settings → Variables and Secrets → Add</strong>. Choose type <strong>Secret</strong> and add each name below. Paste the value you copy, then <strong>Deploy</strong>.<br><br><code>GITHUB_TOKEN</code> your token<br><code>PENDING_GIST_ID</code> your inbox ID<br><code>SPENDLY_KEY</code> a private password for your phone', acts:[A('Copy GITHUB_TOKEN value','copytoken'),A('Copy PENDING_GIST_ID value','copyid'),A('Copy SPENDLY_KEY value','copykey')] },
-        { t:'Shortcut 1 of 3: Start it', b:`Open the <strong>Shortcuts</strong> app.<br>1. Tap <strong>Automation</strong> at the bottom, then <strong>+</strong> (top right), then <strong>Message</strong>.<br>2. Leave <strong>Sender</strong> empty.<br>3. <strong>Message Contains:</strong> <code>Fidelity</code><br>4. Tap <strong>Next</strong> (or <strong>Create New Shortcut</strong>).` },
+        { t:'Shortcut 1 of 3: Start it', b:`Open the <strong>Shortcuts</strong> app.<br>1. Tap <strong>Automation</strong> at the bottom, then <strong>+</strong> (top right), then <strong>Message</strong>.<br>2. Leave <strong>Sender</strong> empty.<br>3. <strong>Message Contains:</strong> a word in every charge text, like your bank’s name (e.g. <code>Fidelity</code>)<br>4. Tap <strong>Next</strong> (or <strong>Create New Shortcut</strong>).` },
         { t:'Shortcut 2 of 3: Add 3 actions', b:`Add these <strong>in order</strong>:<br><strong>① Current Date</strong><br><strong>② Format Date</strong>: set Date Format to <strong>Custom</strong> and type <code>yyyy-MM-dd</code><br><strong>③ Get Contents of URL</strong>. Tap its small <strong>›</strong> to show options:<br>• <strong>URL:</strong> your full address, starting <code>https://</code> and ending <code>.workers.dev</code><br>• <strong>Method:</strong> change GET to <strong>POST</strong><br>• <strong>Headers → Add new header:</strong> key <code>x-spendly-key</code>, value = your SPENDLY_KEY (paste, no spaces)<br>• <strong>Request Body:</strong> <strong>JSON</strong>, then Add new field → <strong>Text</strong>:<br>&nbsp;&nbsp;– key <code>text</code>, tap value, choose variable <strong>Shortcut Input</strong><br>&nbsp;&nbsp;– key <code>date</code>, tap value, choose variable <strong>Formatted Date</strong> (don’t type it)`, acts:[A('Copy SPENDLY_KEY value','copykey')] },
         { t:'Shortcut 3 of 3: Finish', b:`On the last screen choose <strong>Run Immediately</strong>. Turn <strong>Notify When Run</strong> <strong>on</strong> while testing so you see a banner each time it fires. Tap <strong>Done</strong>.` },
-        { t:'Test it from your Mac', b:`Don’t wait for a real charge. Tap below to copy a test command, paste it into <strong>Terminal</strong> on your Mac, and replace <code>YOUR-ADDRESS</code> with your workers.dev address.<br><br><strong>saved</strong> = everything works<br><strong>forbidden</strong> = key doesn’t match Cloudflare<br><strong>unparsed</strong> = text format not recognized<br><strong>github error</strong> = GITHUB_TOKEN or PENDING_GIST_ID is wrong<br><br>Then open Pending Charges to see it.`, acts:[A('Copy test command','copycurl'),A('Open Pending Charges','gopending')] },
+        { t:'Test it from your Mac', b:`Don’t wait for a real charge. Tap below to copy a test command, paste it into <strong>Terminal</strong> on your Mac, and replace <code>YOUR-ADDRESS</code> with your workers.dev address.<br><br><strong>saved</strong> = everything works<br><strong>forbidden</strong> = key doesn’t match Cloudflare<br><strong>github error</strong> = GITHUB_TOKEN or PENDING_GIST_ID is wrong<br><br>Then open Pending Charges to see it.`, acts:[A('Copy test command','copycurl'),A('Open Pending Charges','gopending')] },
+        { t:'Teach Spendly your texts', b:`Spendly reads each charge text itself, so any bank works. Open <strong>Text &amp; Statement Formats</strong>, paste one of your charge texts, and check it reads the right amount and store. If not, type the amount and store name exactly as they appear and tap <strong>Learn this format</strong>.<br><br>Texts it can’t read still arrive in Pending Charges. Tap <strong>Teach Spendly</strong> on one to fix the format.`, acts:[A('Open Formats','formats')] },
         { t:'Try it', b:'After your next card charge, open <strong>Pending Charges</strong>. The charge appears with the payee and category filled in if Spendly recognizes the store. Tap ✓ to approve.<br><br>If nothing appears, check that your Shortcut ran and that the three secrets match.', acts:[A('Open Pending Charges','gopending')] },
         { t:'If it doesn’t work', b:`<strong>Mac test says “forbidden”:</strong> the key in Cloudflare doesn’t match. Re-copy the key here, edit <code>SPENDLY_KEY</code> in Cloudflare, paste, and press <strong>Deploy</strong>.<br><br><strong>Phone says error -1009 (not connected):</strong> the Shortcut couldn’t get online.<br>1. Settings → Cellular → scroll to <strong>Shortcuts</strong> → on<br>2. Turn off Low Data Mode and Low Power Mode<br>3. Turn off any VPN<br>4. Add a <strong>Wait 3 seconds</strong> action at the very top of the Shortcut<br><br><strong>No banner at all:</strong> check Messages → Filters isn’t hiding the sender, and that Message Contains is exactly <code>Fidelity</code>.<br><br><strong>Banner OK but nothing in Pending:</strong> the Gist ID in Cloudflare must match the one in Pending Charges.` },
       ]},
     { id:'statement', icon:'📄', title:'Check a card statement', sub:'2 minutes, any time',
       steps:[
-        { t:'Download from Fidelity', b:'In Fidelity’s website: your credit card → <strong>Statements / Activity → Download → CSV</strong>.' },
+        { t:'Download from Fidelity', b:'On your bank’s or card issuer’s website, open your card’s activity or statements and download as <strong>CSV</strong> (the Excel-style file). Any bank works. The first time, Spendly shows how it read the columns and you confirm.' },
         { t:'Upload it', b:'Spendly matches each statement charge against what you’ve logged. Anything missing is flagged and added to Pending Charges.', acts:[A('Choose CSV…','gorecon')] },
         { t:'Review what’s missing', b:'Fix the payee or category if needed, then tap ✓. Re-uploading the same file won’t create duplicates.', acts:[A('Open Pending Charges','gopending')] },
       ]},
@@ -1504,6 +1509,7 @@ const App = {
         else if (name==='tokenpage') window.open('https://github.com/settings/tokens/new?description=Spendly&scopes=gist','_blank');
         else if (name==='cloudflare') window.open('https://dash.cloudflare.com/sign-up','_blank');
         else if (name==='gosync') { close(); this._buildGitHubSetup(); }
+        else if (name==='formats') { close(); this._openFormats(''); }
         else if (name==='gopending') { close(); this._openPending(); }
         else if (name==='gorecon') { close(); const f = document.createElement('input'); f.type='file'; f.accept='.csv'; f.onchange = () => this._reconcileCSV(f.files[0]); f.click(); }
         else if (name==='copycode') { const c = GH.makeCode(); c ? this._copy(c,'Setup code copied. Paste it on your other device 📋') : this.toast('Connect GitHub first (step 4)','error'); }
@@ -1565,12 +1571,14 @@ const App = {
   },
   _openPending() {
     const cats = this.cats(), esc = x => String(x||'').replace(/"/g,'&quot;');
+    this._reparsePending();
     const list = DB.get('pending', []).slice().sort((a,b)=>(a.date<b.date?1:-1));
     const ov = document.createElement('div'); ov.className = 'quick-add-overlay';
     const rows = list.map(p => {
-      const payee = p.payee || this._resolvePayee(p.raw), sg = this._payeeSuggest(payee) || {category:'',subcategory:''};
+      const payee = p.payee || (p.unparsed ? '' : this._resolvePayee(p.raw)), sg = this._payeeSuggest(payee) || {category:'',subcategory:''};
       return `<div class="pn-row" data-id="${p.id}" data-sub="${esc(sg.subcategory)}" data-pm="${sg.payment_method || DB.get('defaultPaymentMethod','')}" style="background:var(--bg);border-radius:var(--r);padding:10px;margin-bottom:8px;">
-        <div style="display:flex;justify-content:space-between;font-size:13px;color:var(--t2);margin-bottom:6px;"><span>${p.date} · ${p.src==='statement'?'📄 statement':'💬 text'}</span><span><b style="color:var(--t1);font-size:15px;">${this._$(p.amount)}</b> <button class="pn-edit" style="border:none;background:none;color:var(--blue);font-weight:700;font-size:13px;">✏️ Edit</button></span></div>
+        <div style="display:flex;justify-content:space-between;font-size:13px;color:var(--t2);margin-bottom:6px;"><span>${p.date} · ${p.src==='statement'?'📄 statement':'💬 text'}</span><span>${p.amount == null ? '<input class="fi pn-amt" type="number" step="0.01" inputmode="decimal" placeholder="Amount" style="width:96px;padding:4px 8px;">' : '<b style="color:var(--t1);font-size:15px;">' + this._$(p.amount) + '</b>'} <button class="pn-edit" style="border:none;background:none;color:var(--blue);font-weight:700;font-size:13px;">✏️ Edit</button></span></div>
+        ${p.unparsed ? `<div style="font-size:12px;color:var(--t2);margin-bottom:6px;line-height:1.4;">${esc(p.raw)} <button class="pn-teach" style="border:none;background:none;color:var(--blue);font-weight:700;font-size:12px;">Teach Spendly ›</button></div>` : ''}
         <input class="fi pn-payee" value="${esc(payee)}" style="margin-bottom:6px;">
         <div style="display:flex;gap:6px;">
           <select class="fs pn-cat" style="flex:1"><option value="">Category…</option>${cats.map(c=>`<option ${c.name===sg.category?'selected':''}>${c.name}</option>`).join('')}</select>
@@ -1582,6 +1590,7 @@ const App = {
       <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;"><div style="font-size:16px;font-weight:700;">Pending Charges (${list.length})</div>
       <div style="display:flex;gap:8px;"><button id="pn-all" class="update-btn-later" style="font-size:13px;padding:5px 12px;">Approve all categorized</button><button id="pn-help" style="border:none;background:var(--bg);width:28px;height:28px;border-radius:50%;">?</button><button id="pn-close" style="border:none;background:var(--bg);width:28px;height:28px;border-radius:50%;">✕</button></div></div>
       ${!GH.creds() ? '<div style="font-size:13px;color:var(--t2);margin-bottom:10px;">Connect GitHub Sync first (Settings → GitHub Sync).</div>' : !Pending.gid() ? '<button class="btn-p" id="pn-setup" style="margin-bottom:10px;">Turn on text auto-logging</button>' : `<div style="font-size:12px;color:var(--t2);margin-bottom:10px;">Auto-logging ID for setup: <code>${Pending.gid()}</code> <button id="pn-copy" style="border:none;background:none;color:var(--blue);font-weight:600;">Copy</button></div>`}
+      ${this._reconcileLine()}
       ${rows || '<div style="text-align:center;color:var(--t2);padding:24px;">Nothing pending 🎉</div>'}</div>`;
     document.body.appendChild(ov);
     Pending.pull().then(n => { if (n && document.body.contains(ov)) { ov.remove(); this._openPending(); } }).catch(()=>{});
@@ -1590,9 +1599,10 @@ const App = {
     const approve = row => {
       const id = row.dataset.id, p = DB.get('pending', []).find(x=>x.id===id), cat = row.querySelector('.pn-cat').value;
       if (!p || !cat) return false;
+      const amt = p.amount ?? parseFloat(row.querySelector('.pn-amt')?.value); if (isNaN(amt)) return false;
       const payee = row.querySelector('.pn-payee').value.trim(), sub = row.querySelector('.pn-sub').value;
-      this.addTx({ amount:p.amount, date:p.date, payee, category:cat, subcategory:sub, note:'', payment_method: row.dataset.pm || undefined });
-      const al = DB.get('payeeAliases', {}); al[this._cleanDesc(p.raw)] = payee; DB.set('payeeAliases', al);
+      this.addTx({ amount:amt, date:p.date, payee, category:cat, subcategory:sub, note:'', payment_method: row.dataset.pm || undefined });
+      if (!p.unparsed) { const al = DB.get('payeeAliases', {}); al[this._cleanDesc(p.raw)] = payee; DB.set('payeeAliases', al); }
       this._dropPending(id); row.remove(); return true;
     };
     ov.querySelectorAll('.pn-row').forEach(row => {
@@ -1600,7 +1610,7 @@ const App = {
       row.querySelector('.pn-cat').onchange = () => { row.dataset.sub=''; fillSub(row); };
       row.querySelector('.pn-edit').onclick = () => {
         const p = DB.get('pending', []).find(x=>x.id===row.dataset.id); if (!p) return;
-        const data = { amount:p.amount, date:p.date, payee:row.querySelector('.pn-payee').value.trim(), category:row.querySelector('.pn-cat').value, subcategory:row.querySelector('.pn-sub').value, payment_method:row.dataset.pm || '' };
+        const am = p.amount ?? parseFloat(row.querySelector('.pn-amt')?.value), data = { amount:isNaN(am) ? undefined : am, date:p.date, payee:row.querySelector('.pn-payee').value.trim(), category:row.querySelector('.pn-cat').value, subcategory:row.querySelector('.pn-sub').value, payment_method:row.dataset.pm || '' };
         ov.remove(); this._openTxSheet(data, true);
         const save = document.querySelector('#ts-save'); if (!save) return;
         const orig = save.onclick;
@@ -1608,13 +1618,14 @@ const App = {
           const n0 = this.txs().length, payee = (document.querySelector('#ts-payee')?.value || '').trim();
           orig.call(save);
           if (this.txs().length > n0) {
-            const al = DB.get('payeeAliases', {}); if (payee) { al[this._cleanDesc(p.raw)] = payee; DB.set('payeeAliases', al); }
+            const al = DB.get('payeeAliases', {}); if (payee && !p.unparsed) { al[this._cleanDesc(p.raw)] = payee; DB.set('payeeAliases', al); }
             this._dropPending(p.id);
             setTimeout(() => { if (DB.get('pending', []).length) this._openPending(); }, 250);
           }
         };
       };
-      row.querySelector('.pn-ok').onclick = () => { if (!approve(row)) this.toast('Pick a category first','error'); };
+      const th = row.querySelector('.pn-teach'); if (th) th.onclick = () => { const p = DB.get('pending', []).find(x=>x.id===row.dataset.id); ov.remove(); this._openFormats(p ? (p.text || p.raw) : ''); };
+      row.querySelector('.pn-ok').onclick = () => { if (!approve(row)) this.toast('Pick a category (and amount) first','error'); };
       row.querySelector('.pn-x').onclick = () => { this._dropPending(row.dataset.id); row.remove(); };
     });
     ov.querySelector('#pn-all').onclick = () => { let n=0; ov.querySelectorAll('.pn-row').forEach(r=>{ if(approve(r)) n++; }); this.toast(`✅ ${n} charge${n!==1?'s':''} logged`); };
@@ -1644,31 +1655,170 @@ const App = {
     this._updatePendingUI();
   },
 
-  // ── Statement reconciliation (Fidelity CSV) ──────────────────
+  // ── Charge-text parsing ──────────────────────────────────────
+  _parseText(text) {
+    const pats = [...DB.get('textPatterns', []).map(x=>x.re), ...DEFAULT_TEXT_PATTERNS];
+    for (const src of pats) {
+      try { const m = new RegExp(src, 'i').exec(text);
+        if (m && m.groups && m.groups.amt && m.groups.m) { const a = parseFloat(m.groups.amt.replace(/,/g,'')); if (!isNaN(a)) return { amount:a, raw:m.groups.m.trim() }; }
+      } catch {}
+    }
+    return null;
+  },
+  _reparsePending() {
+    let ch = false;
+    const l = DB.get('pending', []).map(p => { if (!p.unparsed) return p; const q = this._parseText(p.text || p.raw); if (!q) return p; ch = true; return { ...p, amount:q.amount, raw:q.raw, unparsed:false }; });
+    if (ch) DB.set('pending', l);
+  },
+  // Build a regex from a sample text + the amount and store name as the person sees them
+  _learnPattern(sample, amtStr, mStr) {
+    const a = amtStr.replace(/^[$£€]\s*/, '').trim(), m = mStr.trim();
+    if (!/^[\d,]+\.\d{2}$/.test(a)) return { err:'Type the amount like 12.34' };
+    const ia = sample.indexOf(a), im = sample.indexOf(m);
+    if (!m || ia < 0 || im < 0 || ia === im) return { err:'Both the amount and the store name must appear exactly in the sample text' };
+    const A = { i:ia, n:a.length, t:String.raw`(?<amt>[\d,]+\.\d{2})` }, M = { i:im, n:m.length, t:String.raw`(?<m>.+?)` };
+    const [f, g] = A.i < M.i ? [A, M] : [M, A];
+    if (f.i + f.n > g.i) return { err:'The amount and store name overlap' };
+    const esc = x => x.replace(/[.*+?^${}()|[\]\\]/g, '\\$&').replace(/\s+/g, '\\s+');
+    const pre = sample.slice(0, f.i).slice(-14).replace(/^.*\d/, ''), mid = sample.slice(f.i + f.n, g.i), post = sample.slice(g.i + g.n).slice(0, 12).replace(/\d.*$/, '');
+    if (!mid.trim()) return { err:'Need some words between the amount and the store name' };
+    let gt = g.t; if (g === M && !post.trim()) gt = String.raw`(?<m>[^\n]+?)\s*$`;
+    const re = esc(pre) + f.t + esc(mid) + gt + esc(post);
+    try { const r = new RegExp(re, 'i').exec(sample); if (!r || r.groups.amt !== a || r.groups.m.trim() !== m) return { err:'Couldn’t build a reliable pattern from that sample' }; } catch { return { err:'Couldn’t build a pattern' }; }
+    return { re };
+  },
+  _fmtDay(d) { return d ? new Date(d.slice(0,10) + 'T00:00').toLocaleDateString('en-US', { month:'short', day:'numeric', year:'numeric' }) : ''; },
+  _reconcileSub() { const l = DB.get('lastReconcile', null); return l ? `Last: ${this._fmtDay(l.at)} · covered through ${this._fmtDay(l.through)}` : 'Upload your card statement CSV'; },
+  _reconcileLine() { const l = DB.get('lastReconcile', null); return l ? `<div style="font-size:12px;color:var(--t2);margin-bottom:10px;">🧾 Last reconciled ${this._fmtDay(l.at)} · statement covered through <strong>${this._fmtDay(l.through)}</strong></div>` : ''; },
+
+  _openFormats(sample) {
+    const esc = x => String(x||'').replace(/&/g,'&amp;').replace(/</g,'&lt;');
+    const ov = document.createElement('div'); ov.className = 'quick-add-overlay';
+    const draw = () => {
+      const pats = DB.get('textPatterns', []), maps = Object.keys(DB.get('csvMaps', {})).length;
+      ov.innerHTML = `<div class="quick-add-sheet" style="max-height:88vh;overflow-y:auto;">
+        <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;"><div style="font-size:18px;font-weight:800;">Text &amp; Statement Formats</div><button id="fm-x" style="border:none;background:var(--bg);width:28px;height:28px;border-radius:50%;">✕</button></div>
+        ${this._reconcileLine()}
+        <div style="font-weight:700;margin:6px 0;">💬 Charge texts</div>
+        <div style="font-size:13px;color:var(--t2);line-height:1.5;margin-bottom:8px;">Paste a charge text from your card. Spendly checks whether it can read it. If not, type the amount and store name exactly as they appear and it learns the format.</div>
+        <textarea class="fi" id="fm-sample" rows="3" placeholder="Paste a charge text here" style="resize:vertical;">${esc(sample)}</textarea>
+        <div id="fm-status" style="font-size:13px;margin:6px 0;min-height:18px;"></div>
+        <div style="display:flex;gap:6px;"><input class="fi" id="fm-amt" placeholder="Amount, e.g. 12.34" style="flex:1"><input class="fi" id="fm-m" placeholder="Store name as shown" style="flex:1.4"></div>
+        <button class="btn-p" id="fm-learn" style="margin:8px 0;">Learn this format</button>
+        ${pats.length ? `<div style="font-size:12px;color:var(--t3);font-weight:700;margin:8px 0 4px;">YOUR LEARNED FORMATS</div>` + pats.map((x,i)=>`<div style="display:flex;gap:8px;align-items:center;background:var(--bg);border-radius:var(--r);padding:8px 10px;margin-bottom:6px;font-size:12px;color:var(--t2);"><span style="flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(x.sample)}</span><button class="fm-del" data-i="${i}" style="border:none;background:none;color:var(--red);">✕</button></div>`).join('') : ''}
+        <div style="font-weight:700;margin:16px 0 6px;">📄 Statement CSVs</div>
+        <div style="font-size:13px;color:var(--t2);line-height:1.5;margin-bottom:8px;">The first time you upload a statement layout, Spendly shows how it read the columns so you can confirm or fix them. Layouts you confirmed: <strong>${maps}</strong>.</div>
+        <button id="fm-forget" class="update-btn-later" style="font-size:13px;padding:6px 12px;">Forget saved statement layouts</button></div>`;
+      const sm = ov.querySelector('#fm-sample'), st = ov.querySelector('#fm-status');
+      const check = () => { const t = sm.value.trim(); if (!t) { st.innerHTML = ''; return; }
+        const q = this._parseText(t); st.innerHTML = q ? `✅ Reads as <strong>${this._$(q.amount)}</strong> at <strong>${esc(q.raw)}</strong>` : '⚠️ Not recognized yet. Fill in the two boxes below.'; };
+      sm.oninput = check; check();
+      ov.querySelector('#fm-x').onclick = () => ov.remove();
+      ov.querySelector('#fm-learn').onclick = () => {
+        const r = this._learnPattern(sm.value, ov.querySelector('#fm-amt').value, ov.querySelector('#fm-m').value);
+        if (r.err) { st.innerHTML = '❌ ' + r.err; return; }
+        const l = DB.get('textPatterns', []); l.unshift({ re:r.re, sample:sm.value.trim().slice(0,160) }); DB.set('textPatterns', l);
+        this._reparsePending(); this._updatePendingUI(); this.toast('Format learned ✓'); draw();
+      };
+      ov.querySelectorAll('.fm-del').forEach(b => b.onclick = () => { const l = DB.get('textPatterns', []); l.splice(+b.dataset.i, 1); DB.set('textPatterns', l); draw(); });
+      ov.querySelector('#fm-forget').onclick = () => { DB.set('csvMaps', {}); this.toast('Saved layouts cleared'); draw(); };
+    };
+    ov.addEventListener('click', e => { if (e.target === ov) ov.remove(); });
+    document.body.appendChild(ov); draw();
+  },
+
+  // ── Statement CSV (any bank) ─────────────────────────────────
+  _csvRows(txt, d) {
+    const rows = []; let row = [], cur = '', q = false; txt = txt.replace(/^\uFEFF/, '');
+    for (let i = 0; i < txt.length; i++) { const ch = txt[i];
+      if (q) { if (ch === '"') { if (txt[i+1] === '"') { cur += '"'; i++; } else q = false; } else cur += ch; }
+      else if (ch === '"') q = true;
+      else if (ch === d) { row.push(cur); cur = ''; }
+      else if (ch === '\n' || ch === '\r') { if (ch === '\r' && txt[i+1] === '\n') i++; row.push(cur); cur = ''; if (row.some(x=>x.trim())) rows.push(row); row = []; }
+      else cur += ch; }
+    row.push(cur); if (row.some(x=>x.trim())) rows.push(row); return rows;
+  },
+  _num(v) { let t = String(v||'').trim(); const neg = /^\(.*\)$/.test(t) || t.startsWith('-'); t = t.replace(/[^\d.]/g, ''); const n = parseFloat(t); return isNaN(n) ? NaN : (neg ? -n : n); },
+  _date(v, f) {
+    const t = String(v||'').trim(); let y, mo, d, m;
+    if ((m = t.match(/^(\d{4})[-/](\d{1,2})[-/](\d{1,2})/))) { y = +m[1]; mo = +m[2]; d = +m[3]; }
+    else if ((m = t.match(/^(\d{1,2})[\/.-](\d{1,2})[\/.-](\d{2,4})/))) { y = +m[3]; if (y < 100) y += 2000; if (f === 'intl') { d = +m[1]; mo = +m[2]; } else { mo = +m[1]; d = +m[2]; } }
+    else return '';
+    if (mo < 1 || mo > 12 || d < 1 || d > 31) return '';
+    return `${y}-${String(mo).padStart(2,'0')}-${String(d).padStart(2,'0')}`;
+  },
+  _csvGuess(h, body) {
+    const find = (...res) => { for (const re of res) { const i = h.findIndex(x=>re.test(x)); if (i >= 0) return i; } return -1; };
+    const m = { date:find(/^(transaction |trans\.? |posted? |posting )?date$/, /date/), desc:find(/^(description|name|merchant|payee|details)$/, /description|merchant|payee|name/, /memo/),
+                amount:find(/^amount$/, /amount/), debit:find(/debit|withdrawal/), credit:find(/credit|deposit/) };
+    const vals = m.amount >= 0 ? body.map(r=>this._num(r[m.amount])).filter(x=>!isNaN(x) && x) : [];
+    m.sign = vals.filter(x=>x<0).length >= vals.filter(x=>x>0).length ? 'neg' : 'pos';
+    const ds = m.date >= 0 ? body.slice(0,40).map(r=>String(r[m.date]||'')) : [];
+    m.dfmt = ds.some(x=>/^\d{4}/.test(x)) ? 'iso' : ds.some(x=>+(x.split(/[\/.-]/)[0]) > 12) ? 'intl' : 'us';
+    return m;
+  },
+  _csvDialog(h, body, g) {
+    return new Promise(res => {
+      const ov = document.createElement('div'); ov.className = 'quick-add-overlay';
+      const opt = (sel, none) => `${none ? `<option value="-1" ${sel<0?'selected':''}>— none —</option>` : ''}${h.map((x,i)=>`<option value="${i}" ${i===sel?'selected':''}>${x||('Column '+(i+1))}</option>`).join('')}`;
+      const row = (id, label, sel, none) => `<div style="display:flex;align-items:center;gap:8px;margin-bottom:6px;"><div style="width:110px;font-size:13px;color:var(--t2);">${label}</div><select class="fs" id="cv-${id}" style="flex:1">${opt(sel, none)}</select></div>`;
+      ov.innerHTML = `<div class="quick-add-sheet" style="max-height:88vh;overflow-y:auto;">
+        <div style="font-size:18px;font-weight:800;margin-bottom:4px;">Check how I read your statement</div>
+        <div style="font-size:13px;color:var(--t2);margin-bottom:10px;line-height:1.5;">Confirm once. Spendly remembers this layout for next time.</div>
+        ${row('date','Date column',g.date)}${row('desc','Store / description',g.desc)}${row('amount','Amount',g.amount,true)}${row('debit','Debit (if split)',g.debit,true)}${row('credit','Credit (if split)',g.credit,true)}
+        <div style="display:flex;align-items:center;gap:8px;margin-bottom:6px;"><div style="width:110px;font-size:13px;color:var(--t2);">Charges are</div><select class="fs" id="cv-sign" style="flex:1"><option value="neg" ${g.sign==='neg'?'selected':''}>negative numbers</option><option value="pos" ${g.sign==='pos'?'selected':''}>positive numbers</option></select></div>
+        <div style="display:flex;align-items:center;gap:8px;margin-bottom:10px;"><div style="width:110px;font-size:13px;color:var(--t2);">Dates are</div><select class="fs" id="cv-dfmt" style="flex:1"><option value="us" ${g.dfmt==='us'?'selected':''}>Month/Day/Year</option><option value="intl" ${g.dfmt==='intl'?'selected':''}>Day/Month/Year</option><option value="iso" ${g.dfmt==='iso'?'selected':''}>Year-Month-Day</option></select></div>
+        <div id="cv-prev" style="background:var(--bg);border-radius:var(--r);padding:10px;font-size:12px;line-height:1.7;margin-bottom:10px;"></div>
+        <div style="display:flex;gap:8px;"><button id="cv-no" style="flex:1;padding:13px;border-radius:var(--r);background:var(--bg);border:none;font-weight:600;color:var(--t1);">Cancel</button><button id="cv-ok" style="flex:2;padding:13px;border-radius:var(--r);background:var(--blue);color:#fff;border:none;font-weight:700;">Looks right</button></div></div>`;
+      document.body.appendChild(ov);
+      const get = () => ({ date:+ov.querySelector('#cv-date').value, desc:+ov.querySelector('#cv-desc').value, amount:+ov.querySelector('#cv-amount').value, debit:+ov.querySelector('#cv-debit').value, credit:+ov.querySelector('#cv-credit').value, sign:ov.querySelector('#cv-sign').value, dfmt:ov.querySelector('#cv-dfmt').value });
+      const prev = () => { const m = get(); ov.querySelector('#cv-prev').innerHTML = body.slice(0,3).map(r => { const e = this._csvEntry(r, m); return e ? `${e.date} · ${(r[m.desc]||'').trim().slice(0,28)} · <strong>${e.amt<0?'refund ':''}${this._$(Math.abs(e.amt))}</strong>` : '⚠️ couldn’t read this row'; }).join('<br>'); };
+      ov.querySelectorAll('select').forEach(x => x.onchange = prev); prev();
+      ov.querySelector('#cv-no').onclick = () => { ov.remove(); res(null); };
+      ov.querySelector('#cv-ok').onclick = () => { const m = get(); if (m.date < 0 || m.desc < 0 || (m.amount < 0 && m.debit < 0 && m.credit < 0)) { this.toast('Pick the date, description and amount columns','error'); return; } ov.remove(); res(m); };
+    });
+  },
+  // One CSV row → { date, amt } where positive amt = charge, negative = refund
+  _csvEntry(r, m) {
+    const date = this._date(r[m.date], m.dfmt); if (!date) return null; let amt;
+    if (m.amount >= 0) { const v = this._num(r[m.amount]); if (isNaN(v)) return null; amt = m.sign === 'neg' ? -v : v; }
+    else { const d = this._num(r[m.debit]) || 0, c = this._num(r[m.credit]) || 0; amt = d ? Math.abs(d) : -Math.abs(c); }
+    return amt ? { date, amt: Math.round(amt*100)/100 } : null;
+  },
   _reconcileCSV(file) {
     if (!file) return;
     const r = new FileReader();
-    r.onload = () => {
-      const split = l => (l.match(/("([^"]|"")*"|[^,]*)(,|$)/g)||[]).map(x=>x.replace(/,$/,'').replace(/^"|"$/g,'').replace(/""/g,'"'));
-      const lines = String(r.result).split(/\r?\n/).filter(Boolean), h = split(lines[0]).map(x=>x.trim().toLowerCase());
-      const iD=h.indexOf('date'), iN=h.indexOf('name'), iA=h.indexOf('amount');
-      if (iD<0||iN<0||iA<0) { this.toast('Unrecognized CSV (need Date, Name, Amount)','error'); return; }
-      const day = d => new Date(d+'T00:00').getTime()/864e5;
-      const pool = [...this.txs(), ...DB.get('pending',[]).filter(p=>p.src==='text')].map(t=>({a:+t.amount, d:day(t.date), used:false}));
-      const pend = DB.get('pending', []), done = DB.get('pendingDone', {}), seen = {}; let matched=0, added=0;
-      lines.slice(1).forEach(l => {
-        const c = split(l), date = c[iD], name = (c[iN]||'').trim(), amt = -parseFloat(c[iA]);
-        if (!date || isNaN(amt) || /PAYMENT/i.test(name)) return;
+    r.onload = async () => {
+      const txt = String(r.result), first = txt.split(/\r?\n/).find(l=>l.trim()) || '';
+      const d = (first.match(/;/g)||[]).length > (first.match(/,/g)||[]).length ? ';' : (first.match(/\t/g)||[]).length > (first.match(/,/g)||[]).length ? '\t' : ',';
+      const all = this._csvRows(txt, d);
+      let hi = all.slice(0,12).findIndex(r => r.length >= 3 && r.some(c=>/date/i.test(c)) && r.some(c=>/amount|debit|credit/i.test(c))); if (hi < 0) hi = 0;
+      const h = all[hi].map(x=>x.trim()), hl = h.map(x=>x.toLowerCase()), body = all.slice(hi+1);
+      if (!body.length) { this.toast('That file has no rows','error'); return; }
+      const sig = hl.join('|'), maps = DB.get('csvMaps', {});
+      let map = maps[sig];
+      if (!map) { map = await this._csvDialog(h, body, this._csvGuess(hl, body)); if (!map) return; maps[sig] = map; DB.set('csvMaps', maps); }
+      const day = x => new Date(x+'T00:00').getTime()/864e5;
+      const pend = DB.get('pending', []), done = DB.get('pendingDone', {}), seen = {};
+      const pool = [...this.txs(), ...pend.filter(p=>p.src==='text' && p.amount != null)].map(t=>({a:+t.amount, d:day(t.date), used:false}));
+      let matched = 0, added = 0; const dates = [];
+      body.forEach(row => {
+        const e = this._csvEntry(row, map), name = String(row[map.desc]||'').trim();
+        if (!e || /payment|thank you|autopay|pymt/i.test(name)) return;
+        dates.push(e.date);
         let best = null;
-        pool.forEach(t => { const dd=Math.abs(t.d-day(date)); if(!t.used && Math.abs(t.a-amt)<.005 && dd<=5 && (!best||dd<best.dd)) best={t,dd}; });
+        pool.forEach(t => { const dd = Math.abs(t.d - day(e.date)); if (!t.used && Math.abs(t.a - e.amt) < .005 && dd <= 5 && (!best || dd < best.dd)) best = { t, dd }; });
         if (best) { best.t.used = true; matched++; return; }
-        const k = `${date}_${amt}_${this._cleanDesc(name)}`; seen[k]=(seen[k]||0)+1;
+        const k = `${e.date}_${e.amt}_${this._cleanDesc(name)}`; seen[k] = (seen[k]||0) + 1;
         const id = 'st_' + k.replace(/[^A-Za-z0-9._-]/g,'') + '_' + seen[k];
         if (done[id] || pend.some(p=>p.id===id)) return;
-        pend.push({ id, amount:amt, date, raw:name, src:'statement' }); added++;
+        pend.push({ id, amount:e.amt, date:e.date, raw:name, src:'statement' }); added++;
       });
+      if (!dates.length) { this.toast('No charges could be read. Re-check the column layout (Settings → Formats)','error'); delete maps[sig]; DB.set('csvMaps', maps); return; }
+      dates.sort();
       DB.set('pending', pend); this._updatePendingUI();
-      this.toast(`${matched} matched · ${added} missing → Pending`);
+      DB.set('lastReconcile', { at:new Date().toISOString(), from:dates[0], through:dates[dates.length-1], matched, added }); this._scheduleSync();
+      this.toast(`${matched} matched · ${added} missing → Pending · through ${this._fmtDay(dates[dates.length-1])}`);
       if (added) this._openPending();
     };
     r.readAsText(file);
@@ -3293,7 +3443,8 @@ const App = {
       <div class="section-lbl">Auto-logging</div>
       <div class="group" style="margin-bottom:12px;">
         <div class="set-item" id="pend-open" style="cursor:pointer;"><div class="set-icon" style="background:var(--orange,#FF9500);">📥</div><div style="flex:1;"><div class="set-name">Pending Charges (${DB.get('pending',[]).length})</div><div style="font-size:12px;color:var(--t2);">Review texted &amp; statement charges</div></div></div>
-        <div class="set-item" id="recon-open" style="cursor:pointer;"><div class="set-icon" style="background:var(--indigo);">📄</div><div style="flex:1;"><div class="set-name">Reconcile Statement</div><div style="font-size:12px;color:var(--t2);">Upload Fidelity CSV, flag missing charges</div></div></div>
+        <div class="set-item" id="recon-open" style="cursor:pointer;"><div class="set-icon" style="background:var(--indigo);">📄</div><div style="flex:1;"><div class="set-name">Reconcile Statement</div><div style="font-size:12px;color:var(--t2);">${this._reconcileSub()}</div></div></div>
+        <div class="set-item" id="fmt-open" style="cursor:pointer;"><div class="set-icon" style="background:var(--teal);">🧩</div><div style="flex:1;"><div class="set-name">Text &amp; Statement Formats</div><div style="font-size:12px;color:var(--t2);">Teach Spendly your bank’s texts and CSV</div></div></div>
         <input type="file" id="recon-file" accept=".csv" class="hidden">
       </div>
       <div class="section-lbl">Import &amp; Export</div>
@@ -3384,6 +3535,7 @@ const App = {
     document.getElementById('csv-file-input').onchange = e=>this._importCSV(e.target.files[0]);
     document.getElementById('imp-info').onclick = ()=>this._showCSVFormat();
     document.getElementById('pend-open').onclick = ()=>this._openPending();
+    document.getElementById('fmt-open').onclick = ()=>this._openFormats('');
     document.getElementById('guide-open').onclick = ()=>this._openGuide();
     document.getElementById('recon-open').onclick = ()=>document.getElementById('recon-file').click();
     document.getElementById('recon-file').onchange = e=>{ this._reconcileCSV(e.target.files[0]); e.target.value=''; };

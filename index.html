@@ -835,7 +835,7 @@ export default {
 // ============================================================
 
 // ── Version ──────────────────────────────────────────────────
-const CURRENT_VERSION = '1.41.0';
+const CURRENT_VERSION = '1.42.0';
 
 // ── Theme — apply immediately to avoid flash of wrong theme ──
 (function() {
@@ -878,6 +878,7 @@ const GH = {
       _saved: new Date().toISOString(),
       _settingsMod: DB.get('settingsMod', ''),
       lastReconcile: DB.get('lastReconcile', null),
+      workerKey: DB.get('workerKey', ''), workerKeyMod: DB.get('workerKeyMod', ''),
       txs:       DB.get('txs', []),
       deletedIds: DB.get('deletedIds', {}),
       cats:      DB.get('cats', DEFAULT_CATS),
@@ -1006,6 +1007,10 @@ const GH = {
 
     const lr = DB.get('lastReconcile', null), rr = remote.lastReconcile || null;
     if (rr && (!lr || rr.at > lr.at)) DB.set('lastReconcile', rr); else if (lr && (!rr || lr.at > rr.at)) settingsPush = true;
+    // Shared auto-logging key: newest wins; on a tie the smaller string wins so devices converge
+    const lk = DB.get('workerKey', ''), lkm = DB.get('workerKeyMod', ''), rk = remote.workerKey || '', rkm = remote.workerKeyMod || '';
+    if (rk && rk !== lk) { if (!lk || rkm > lkm || (rkm === lkm && rk < lk)) { DB.set('workerKey', rk); DB.set('workerKeyMod', rkm); } else settingsPush = true; }
+    else if (lk && !rk) settingsPush = true;
     if (needPush || settingsPush) await this.push();
     else DB.set('lastGhSync', new Date().toISOString());
     return { changed: changedLocal || settingsChanged };
@@ -1443,7 +1448,12 @@ const App = {
 
   // ── Setup Guide ──────────────────────────────────────────────
   _copy(text, msg) { return navigator.clipboard.writeText(text).then(()=>this.toast(msg||'Copied ✓')).catch(()=>this.toast('Copy failed — try again','error')); },
-  _workerKey() { let k = DB.get('workerKey', null); if (!k) { k = (crypto.randomUUID()+crypto.randomUUID()).replace(/-/g,''); DB.set('workerKey', k); } return k; },
+  _workerKey() { let k = DB.get('workerKey', null); if (!k) { k = (crypto.randomUUID()+crypto.randomUUID()).replace(/-/g,''); DB.set('workerKey', k); DB.set('workerKeyMod', new Date().toISOString()); } return k; },
+  // Adopt the shared key from the cloud before ever creating a new one
+  async _ensureKey() {
+    if (!DB.get('workerKey', '') && GH.creds()?.gistId) { try { await GH.sync(true); } catch {} }
+    const k = this._workerKey(); this._scheduleSync(); return k;
+  },
   _guideData() {
     const A = (label, act) => ({ label, act });
     return [
@@ -1460,14 +1470,14 @@ const App = {
         { t:'How it works', b:'When Fidelity texts you about a charge, your iPhone passes the text to a small free service. That service drops it into your <strong>Pending Charges</strong> inbox. You approve new charges with one tap.<br><br>You’ll need: ✅ Sync connected (guide above), a free <strong>Cloudflare</strong> account, and your iPhone.' },
         { t:'Turn on the inbox', b:'This creates a private inbox for pending charges in your GitHub.', acts:[A('Turn on pending inbox','setuppending')] },
         { t:'Create the free service', b:'1. Sign up at Cloudflare (free).<br>2. Go to <strong>Workers &amp; Pages → Create → Start with Hello World → Deploy</strong>.<br>3. Tap <strong>Edit code</strong>, delete everything, paste the code you copy below, and tap <strong>Deploy</strong>.<br>4. Note the web address ending in <code>.workers.dev</code>. You’ll need it in the last step.', acts:[A('Open Cloudflare ↗','cloudflare'),A('Copy service code','copyworker')] },
-        { t:'Add three secret settings', b:'In your Worker: <strong>Settings → Variables and Secrets → Add</strong>. Choose type <strong>Secret</strong> and add each name below. Paste the value you copy, then <strong>Deploy</strong>.<br><br><code>GITHUB_TOKEN</code> your token<br><code>PENDING_GIST_ID</code> your inbox ID<br><code>SPENDLY_KEY</code> a private password for your phone', acts:[A('Copy GITHUB_TOKEN value','copytoken'),A('Copy PENDING_GIST_ID value','copyid'),A('Copy SPENDLY_KEY value','copykey')] },
+        { t:'Add three secret settings', b:'In your Worker: <strong>Settings → Variables and Secrets → Add</strong>. Choose type <strong>Secret</strong> and add each name below. Paste the value you copy, then <strong>Deploy</strong>.<br><br><code>GITHUB_TOKEN</code> your token<br><code>PENDING_GIST_ID</code> your inbox ID<br><code>SPENDLY_KEY</code> a private password for your phone', acts:[A('Copy GITHUB_TOKEN value','copytoken'),A('Copy PENDING_GIST_ID value','copyid'),A('Copy SPENDLY_KEY value','copykey'),A('Enter a key I already use','setkey')] },
         { t:'Shortcut 1 of 3: Start it', b:`Open the <strong>Shortcuts</strong> app.<br>1. Tap <strong>Automation</strong> at the bottom, then <strong>+</strong> (top right), then <strong>Message</strong>.<br>2. Leave <strong>Sender</strong> empty.<br>3. <strong>Message Contains:</strong> a word in every charge text, like your bank’s name (e.g. <code>Fidelity</code>)<br>4. Tap <strong>Next</strong> (or <strong>Create New Shortcut</strong>).` },
         { t:'Shortcut 2 of 3: Add 3 actions', b:`Add these <strong>in order</strong>:<br><strong>① Current Date</strong><br><strong>② Format Date</strong>: set Date Format to <strong>Custom</strong> and type <code>yyyy-MM-dd</code><br><strong>③ Get Contents of URL</strong>. Tap its small <strong>›</strong> to show options:<br>• <strong>URL:</strong> your full address, starting <code>https://</code> and ending <code>.workers.dev</code><br>• <strong>Method:</strong> change GET to <strong>POST</strong><br>• <strong>Headers → Add new header:</strong> key <code>x-spendly-key</code>, value = your SPENDLY_KEY (paste, no spaces)<br>• <strong>Request Body:</strong> <strong>JSON</strong>, then Add new field → <strong>Text</strong>:<br>&nbsp;&nbsp;– key <code>text</code>, tap value, choose variable <strong>Shortcut Input</strong><br>&nbsp;&nbsp;– key <code>date</code>, tap value, choose variable <strong>Formatted Date</strong> (don’t type it)`, acts:[A('Copy SPENDLY_KEY value','copykey')] },
         { t:'Shortcut 3 of 3: Finish', b:`On the last screen choose <strong>Run Immediately</strong>. Turn <strong>Notify When Run</strong> <strong>on</strong> while testing so you see a banner each time it fires. Tap <strong>Done</strong>.` },
         { t:'Test it from your Mac', b:`Don’t wait for a real charge. Tap below to copy a test command, paste it into <strong>Terminal</strong> on your Mac, and replace <code>YOUR-ADDRESS</code> with your workers.dev address.<br><br><strong>saved</strong> = everything works<br><strong>forbidden</strong> = key doesn’t match Cloudflare<br><strong>github error</strong> = GITHUB_TOKEN or PENDING_GIST_ID is wrong<br><br>Then open Pending Charges to see it.`, acts:[A('Copy test command','copycurl'),A('Open Pending Charges','gopending')] },
         { t:'Teach Spendly your texts', b:`Spendly reads each charge text itself, so any bank works. Open <strong>Text &amp; Statement Formats</strong>, paste one of your charge texts, and check it reads the right amount and store. If not, type the amount and store name exactly as they appear and tap <strong>Learn this format</strong>.<br><br>Texts it can’t read still arrive in Pending Charges. Tap <strong>Teach Spendly</strong> on one to fix the format.`, acts:[A('Open Formats','formats')] },
         { t:'Try it', b:'After your next card charge, open <strong>Pending Charges</strong>. The charge appears with the payee and category filled in if Spendly recognizes the store. Tap ✓ to approve.<br><br>If nothing appears, check that your Shortcut ran and that the three secrets match.', acts:[A('Open Pending Charges','gopending')] },
-        { t:'If it doesn’t work', b:`<strong>Mac test says “forbidden”:</strong> the key in Cloudflare doesn’t match. Re-copy the key here, edit <code>SPENDLY_KEY</code> in Cloudflare, paste, and press <strong>Deploy</strong>.<br><br><strong>Phone says error -1009 (not connected):</strong> the Shortcut couldn’t get online.<br>1. Settings → Cellular → scroll to <strong>Shortcuts</strong> → on<br>2. Turn off Low Data Mode and Low Power Mode<br>3. Turn off any VPN<br>4. Add a <strong>Wait 3 seconds</strong> action at the very top of the Shortcut<br><br><strong>No banner at all:</strong> check Messages → Filters isn’t hiding the sender, and that Message Contains is exactly <code>Fidelity</code>.<br><br><strong>Banner OK but nothing in Pending:</strong> the Gist ID in Cloudflare must match the one in Pending Charges.` },
+        { t:'If it doesn’t work', b:`<strong>“forbidden”:</strong> the key in Cloudflare doesn’t match the one in the Shortcut. Your key now syncs between your devices, so tap <strong>Copy SPENDLY_KEY value</strong> on any of them, paste it into both Cloudflare (<code>SPENDLY_KEY</code> → Edit → <strong>Deploy</strong>) and the Shortcut’s <code>x-spendly-key</code> header. Tip: copy on your iPhone and paste on your Mac with Universal Clipboard, or send it to yourself in Notes.<br><br><strong>Phone says error -1009 (not connected):</strong> the Shortcut couldn’t get online.<br>1. Settings → Cellular → scroll to <strong>Shortcuts</strong> → on<br>2. Turn off Low Data Mode and Low Power Mode<br>3. Turn off any VPN<br>4. Add a <strong>Wait 3 seconds</strong> action at the very top of the Shortcut<br><br><strong>No banner at all:</strong> check Messages → Filters isn’t hiding the sender, and that Message Contains is exactly <code>Fidelity</code>.<br><br><strong>Banner OK but nothing in Pending:</strong> the Gist ID in Cloudflare must match the one in Pending Charges.` },
       ]},
     { id:'statement', icon:'📄', title:'Check a card statement', sub:'2 minutes, any time',
       steps:[
@@ -1517,8 +1527,9 @@ const App = {
         else if (name==='copyworker') this._copy(document.getElementById('worker-src').textContent.trim(),'Service code copied ✓');
         else if (name==='copytoken') { const c = GH.creds(); c ? this._copy(c.token,'Token copied. Keep it private.') : this.toast('Connect GitHub first','error'); }
         else if (name==='copyid') { Pending.gid() ? this._copy(Pending.gid(),'Inbox ID copied ✓') : this.toast('Do “Turn on the inbox” first','error'); }
-        else if (name==='copycurl') this._copy(`curl -X POST https://YOUR-ADDRESS.workers.dev -H "x-spendly-key: ${this._workerKey()}" -H "Content-Type: application/json" -d '{"text":"Fidelity (R) Credit Card: Your card ending in 1234 was charged $5.00 at TEST SHOP. Msg&Data rates may apply. Reply STOP to cancel.","date":"${new Date().toISOString().slice(0,10)}"}'`,'Test command copied ✓');
-        else if (name==='copykey') { const k=this._workerKey(); this._copy(k,'Key copied ✓ (ends …'+k.slice(-4)+')'); }
+        else if (name==='copycurl') this._copy(`curl -X POST https://YOUR-ADDRESS.workers.dev -H "x-spendly-key: ${await this._ensureKey()}" -H "Content-Type: application/json" -d '{"text":"Fidelity (R) Credit Card: Your card ending in 1234 was charged $5.00 at TEST SHOP. Msg&Data rates may apply. Reply STOP to cancel.","date":"${new Date().toISOString().slice(0,10)}"}'`,'Test command copied ✓');
+        else if (name==='setkey') { const v = prompt('Paste the SPENDLY_KEY you want to use. It will sync to your other devices.'); if (v && v.trim().length >= 16) { DB.set('workerKey', v.trim()); DB.set('workerKeyMod', new Date().toISOString()); this._scheduleSync(); this.toast('Key saved (ends …' + v.trim().slice(-4) + ')'); } else if (v) this.toast('Keys should be at least 16 characters','error'); }
+        else if (name==='copykey') { const k=await this._ensureKey(); this._copy(k,'Key copied ✓ (ends …'+k.slice(-4)+')'); }
       } catch(e) { this.toast(GH.friendly(e),'error'); }
     };
     const run = (g, i) => {

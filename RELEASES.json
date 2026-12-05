@@ -1,5 +1,15 @@
 [
 {
+  "version": "1.42.0",
+  "date": "2026-12-05",
+  "url": "https://raw.githubusercontent.com/isaac-einstein36/spendly/main/index.html",
+  "notes": [
+    "Auto-logging key now syncs between your devices so iPhone and Mac always match",
+    "Added an 'Enter a key I already use' option in the Setup Guide",
+    "Clearer help for 'forbidden' errors when setting up the Shortcut"
+  ]
+},  
+{
   "version": "1.41.0",
   "date": "2026-12-05",
   "url": "https://raw.githubusercontent.com/isaac-einstein36/spendly/main/index.html",

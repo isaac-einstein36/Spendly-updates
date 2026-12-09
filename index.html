@@ -895,7 +895,7 @@ export default {
 // ============================================================
 
 // ── Version ──────────────────────────────────────────────────
-const CURRENT_VERSION = '2.2.0';
+const CURRENT_VERSION = '2.3.0';
 // Where the in-app feedback form sends email. Put your address between the quotes.
 const FEEDBACK_EMAIL = '';
 
@@ -3831,10 +3831,10 @@ const App = {
     if (emailDisplay && !storedEmail) emailDisplay.style.color = 'var(--red)';
 
     const buildCSV = () => {
-      const header = 'Date,Amount,Category,Subcategory,Payee,Note';
+      const header = this._TX_HEADER.join(',');
       const rows = txs
         .sort((a,b) => new Date(a.date) - new Date(b.date))
-        .map(t => [t.date, t.amount, t.category, t.subcategory||'', t.payee||'', t.note||'']
+        .map(t => this._txRow(t)
           .map(v => `"${String(v).replace(/"/g,'""')}"`)
           .join(','));
       return [header, ...rows].join('\n');
@@ -3895,13 +3895,36 @@ const App = {
   },
 
   // ── Import / Export ──────────────────────────────────────────
+  // Charge columns shared by every export. Payment method and budget plans are written by name.
+  _TX_HEADER: ['Date','Amount','Category','Subcategory','Payee','Note','Payment Method','Budget Plans'],
+  _txRow(t) {
+    const pm = this.paymentMethods().find(m => m.id === t.payment_method), plans = this.budgetPlans();
+    const pl = (t.budget_ids || []).map(id => plans.find(p => p.id === id)?.name || id).join(' | ');
+    return [t.date, t.amount, t.category, t.subcategory||'', t.payee||'', t.note||'', pm ? pm.name : (t.payment_method||''), pl];
+  },
+  // Find a payment method / budget plan by name or id, creating it when the name is new
+  _ensurePM(name) {
+    const k = String(name||'').trim(); if (!k) return null;
+    const list = this.paymentMethods(), hit = list.find(m => m.id === k || m.name.toLowerCase() === k.toLowerCase());
+    if (hit) return hit.id;
+    let id = k.toLowerCase().replace(/[^a-z0-9]+/g,'-').replace(/^-|-$/g,'') || 'pm'; while (list.some(m => m.id === id)) id += '-2';
+    this.savePaymentMethods([...list, { id, name:k, icon:'💳', color:'#636366' }]); return id;
+  },
+  _ensurePlan(name) {
+    const k = String(name||'').trim(); if (!k) return null;
+    const list = this.budgetPlans(), hit = list.find(p => p.id === k || p.name.toLowerCase() === k.toLowerCase());
+    if (hit) { if (!DB.get('budgetPlans', null)) this.saveBudgetPlans(list); return hit.id; }
+    let id = k.toLowerCase().replace(/[^a-z0-9]+/g,'-').replace(/^-|-$/g,'') || 'plan'; while (list.some(p => p.id === id)) id += '-2';
+    this.saveBudgetPlans([...list, { id, name:k, icon:'📋', color:'#007aff', categoryLimits:{}, monthlyLimit:null }]); return id;
+  },
+
   _exportCSV() {
     const txs = this.txs();
     if (!txs.length) { this.toast('No charges to export',''); return; }
-    const header = 'Date,Amount,Category,Subcategory,Payee,Note';
+    const header = this._TX_HEADER.join(',');
     const rows = txs
       .sort((a,b)=>new Date(a.date)-new Date(b.date))
-      .map(t => [t.date, t.amount, t.category, t.subcategory||'', t.payee||'', t.note||''].map(v=>`"${String(v).replace(/"/g,'""')}"`).join(','));
+      .map(t => this._txRow(t).map(v=>`"${String(v).replace(/"/g,'""')}"`).join(','));
     const csv = [header, ...rows].join('\n');
     this._download('spendly_export.csv', 'text/csv', csv);
     DB.set('lastBackup', new Date().toISOString());
@@ -3916,8 +3939,7 @@ const App = {
     const wb = XLSX.utils.book_new();
 
     // Transactions sheet
-    const txData = [['Date','Amount','Category','Subcategory','Payee','Note'],
-      ...txs.map(t=>[t.date, t.amount, t.category, t.subcategory||'', t.payee||'', t.note||''])];
+    const txData = [this._TX_HEADER, ...txs.map(t=>this._txRow(t))];
     XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet(txData), 'Transactions');
 
     // Summary sheet
@@ -3976,10 +3998,12 @@ const App = {
         const cols = lines[0].split(',').map(c=>c.replace(/"/g,'').trim().toLowerCase());
         const iDate=cols.indexOf('date'), iAmt=cols.indexOf('amount'),
               iCat=cols.indexOf('category'), iSub=cols.indexOf('subcategory'),
-              iPay=cols.indexOf('payee'), iNote=cols.indexOf('note');
-        let imported = 0, skipped = 0, badDate = 0;
+              iPay=cols.indexOf('payee'), iNote=cols.indexOf('note'),
+              iPM=cols.findIndex(c=>['payment method','paymentmethod','payment_method','payment'].includes(c)),
+              iPl=cols.findIndex(c=>['budget plans','budget plan','budgetplans','plans','plan'].includes(c));
+        let imported = 0, skipped = 0, badDate = 0, updated = 0;
         const txs = this.txs();
-        const existing = new Set(txs.map(t=>`${t.date}|${t.amount}|${t.category}|${t.payee}`));
+        const existing = new Map(txs.map(t=>[`${t.date}|${t.amount}|${t.category}|${t.payee}`, t]));
         lines.slice(1).forEach(line => {
           if (!line.trim()) return;
           const parts = this._parseCSVLine(line);
@@ -3992,13 +4016,26 @@ const App = {
           const subcategory = iSub>=0 ? parts[iSub]?.replace(/"/g,'').trim() : '';
           const payee = iPay>=0 ? parts[iPay]?.replace(/"/g,'').trim() : '';
           const note  = iNote>=0 ? parts[iNote]?.replace(/"/g,'').trim() : '';
+          const clean = i => i>=0 ? (parts[i]||'').replace(/"/g,'').trim() : '';
+          const pmId = this._ensurePM(clean(iPM));
+          const planIds = clean(iPl).split(/[|;]/).map(s => this._ensurePlan(s)).filter(Boolean);
           const key = `${date}|${amount}|${category}|${payee}`;
-          if (existing.has(key)) { skipped++; return; }
-          txs.push({ id:crypto.randomUUID(), date, amount, category, subcategory, payee, note, createdAt:new Date().toISOString() });
-          existing.add(key); imported++;
+          const old = existing.get(key);
+          if (old) {   // already have this charge: just fill in a missing payment method / plans
+            let u = false;
+            if (pmId && !old.payment_method) { old.payment_method = pmId; u = true; }
+            if (planIds.length && !old.budget_ids?.length) { old.budget_ids = planIds; u = true; }
+            if (u) updated++; else skipped++;
+            return;
+          }
+          const tx = { id:crypto.randomUUID(), date, amount, category, subcategory, payee, note, createdAt:new Date().toISOString() };
+          if (pmId) tx.payment_method = pmId;
+          if (planIds.length) tx.budget_ids = planIds;
+          txs.push(tx); existing.set(key, tx); imported++;
         });
         this.saveTxs(txs);
         let msg = `Imported ${imported} charges`;
+        if (updated) msg += `, updated ${updated} existing`;
         if (skipped) msg += ` (${skipped} skipped)`;
         if (badDate) msg += ` ⚠ ${badDate} dates may need review`;
         this.toast(msg);
@@ -4049,9 +4086,9 @@ const App = {
       <div class="sheet-body">
         <p style="font-size:14px;color:var(--t2);margin-bottom:12px;">Your CSV must have a header row with these columns:</p>
         <div class="group" style="margin:0 0 12px;">
-          ${['Date (YYYY-MM-DD)','Amount (number)','Category','Subcategory','Payee','Note'].map(c=>`<div class="grow"><span class="grow-label" style="font-size:14px;">${c}</span></div>`).join('')}
+          ${['Date (YYYY-MM-DD)','Amount (number)','Category','Subcategory','Payee','Note','Payment Method (name)','Budget Plans (names, separated by |)'].map(c=>`<div class="grow"><span class="grow-label" style="font-size:14px;">${c}</span></div>`).join('')}
         </div>
-        <p style="font-size:13px;color:var(--t3);">Date and Amount are required. All others are optional. Duplicate rows (same date+amount+category+payee) are skipped automatically.</p>
+        <p style="font-size:13px;color:var(--t3);">Date and Amount are required. All others are optional. If a row matches a charge you already have (same date, amount, category and payee), Spendly won’t duplicate it, but it will fill in that charge’s payment method and budget plans if they’re empty. Unknown payment methods and plans are created automatically.</p>
         <p style="font-size:13px;color:var(--t3);margin-top:8px;">Export a CSV first to see the exact format Spendly expects.</p>
         <div style="height:8px;"></div>
       </div>`);

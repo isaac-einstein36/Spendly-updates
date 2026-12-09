@@ -1,5 +1,14 @@
 [
-
+{
+  
+  "version": "2.2.0",
+  "date": "2026-12-09",
+  "url": "https://raw.githubusercontent.com/isaac-einstein36/spendly/main/index.html",
+  "notes": [
+    "Improved portability to new version",
+    "Improved account settings"
+  ]
+},   
 {
   "version": "2.1.0",
   "date": "2026-12-08",

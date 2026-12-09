@@ -803,6 +803,7 @@ input,select,textarea{font-family:inherit}
         <svg id="sync-icon" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="2" width="18" height="18"><path d="M4 4v5h5M15 16v-5h-5" stroke-linecap="round" stroke-linejoin="round"/><path d="M16.5 7.5A6 6 0 0 0 5 5.1M3.5 12.5A6 6 0 0 0 15 14.9" stroke-linecap="round" stroke-linejoin="round"/></svg>
         <span id="sync-dot" style="display:none;position:absolute;top:5px;right:5px;width:7px;height:7px;border-radius:50%;background:var(--green);border:1.5px solid #fff;"></span>
       </button>
+      <button class="hdr-btn" id="hdr-acct-btn" title="Account" style="font-weight:800;font-size:14px;background:var(--blue);color:#fff;">?</button>
       <button class="hdr-btn" id="hdr-filter-btn">
         <svg viewBox="0 0 20 20" fill="currentColor" width="18" height="18">
           <path fill-rule="evenodd" d="M3 5a1 1 0 011-1h12a1 1 0 110 2H4a1 1 0 01-1-1zm2 4a1 1 0 011-1h8a1 1 0 110 2H6a1 1 0 01-1-1zm3 4a1 1 0 011-1h2a1 1 0 110 2h-2a1 1 0 01-1-1z" clip-rule="evenodd"/>
@@ -852,14 +853,25 @@ const API_KEY = 'AIzaSyBs45pUjlY76vBRN26W3r54Z6tn1m6X5SU', PROJECT = 'spendly-sy
 export default {
   async fetch(req, env) {
     if (req.method !== 'POST') return new Response('ok');
-    if (req.headers.get('x-spendly-key') !== env.SPENDLY_KEY) return new Response('forbidden', { status: 403 });
-    const { text = '', date = '' } = await req.json().catch(() => ({}));
-    if (!text.trim()) return new Response('empty', { status: 400 });
+    if (req.headers.get('x-spendly-key') !== env.SPENDLY_KEY) return new Response('forbidden: wrong x-spendly-key', { status: 403 });
+    // Accept JSON, form data or plain text (Shortcuts can send any of them, and bank text can break hand-built JSON)
+    const raw = await req.text();
+    let text = '', date = '';
+    try { const j = JSON.parse(raw); text = j.text ?? j.body ?? j.message ?? ''; date = j.date ?? ''; if (typeof j === 'string') text = j; }
+    catch {
+      const f = new URLSearchParams(raw);
+      if (f.get('text') || f.get('body') || f.get('message')) { text = f.get('text') || f.get('body') || f.get('message'); date = f.get('date') || ''; }
+      else { const m = raw.match(/"text"\s*:\s*"([\s\S]*?)"\s*(?:,\s*"date"|\}\s*$)/); text = m ? m[1].replace(/\\n/g, '\n') : raw; const d = raw.match(/"date"\s*:\s*"([^"]*)"/); date = d ? d[1] : ''; }
+    }
+    if (Array.isArray(text)) text = text.join('\n');
+    text = String(text ?? '').trim();
+    if (!text) return new Response('empty: no text found in request (got ' + raw.length + ' chars)', { status: 400 });
+    const dt = new Date(date); date = isNaN(dt) ? new Date().toISOString().slice(0, 10) : dt.toISOString().slice(0, 10);
     const t = await fetch(`https://securetoken.googleapis.com/v1/token?key=${API_KEY}`, {
       method: 'POST', headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
       body: 'grant_type=refresh_token&refresh_token=' + encodeURIComponent(env.FIREBASE_REFRESH_TOKEN),
     });
-    if (!t.ok) return new Response('auth error', { status: 502 });
+    if (!t.ok) return new Response('auth error: FIREBASE_REFRESH_TOKEN rejected (' + t.status + ')', { status: 502 });
     const { id_token } = await t.json();
     const id = crypto.randomUUID(), s = v => ({ stringValue: String(v) });
     const item = { id: s(id), text: s(text), date: s(date || new Date().toISOString().slice(0, 10)), received: { integerValue: String(Date.now()) } };
@@ -868,7 +880,7 @@ export default {
       method: 'PATCH', headers: { Authorization: `Bearer ${id_token}`, 'Content-Type': 'application/json' },
       body: JSON.stringify({ fields: { items: { mapValue: { fields: { [id]: { mapValue: { fields: item } } } } } } }),
     });
-    return new Response(r.ok ? 'saved' : 'save error', { status: r.ok ? 200 : 502 });
+    return new Response(r.ok ? 'saved' : 'save error ' + r.status + ': ' + (await r.text()).slice(0, 200), { status: r.ok ? 200 : 502 });
   },
 };
 </script>
@@ -883,7 +895,7 @@ export default {
 // ============================================================
 
 // ── Version ──────────────────────────────────────────────────
-const CURRENT_VERSION = '2.1.0';
+const CURRENT_VERSION = '2.2.0';
 // Where the in-app feedback form sends email. Put your address between the quotes.
 const FEEDBACK_EMAIL = '';
 
@@ -914,13 +926,13 @@ const FIREBASE_CONFIG = {
   appId: "1:39068783662:web:721883af457cbf68f83bbf"
 };
 const SYNC_COL = 'spendly_sync', PENDING_COL = 'spendly_pending', DELETED_COL = 'spendly_deleted';
-const SYNC_KEYS = ['txs','deletedIds','cats','budgets','recurring','rollover','paymentMethods','budgetPlans','pending','pendingDone','pendingOn','settingsMod','lastGhSync','lastReconcile','workerKey','workerKeyMod','cloudUid'];
+const PREF_KEYS = ['textPatterns','payeeAliases','csvMaps','defaultPaymentMethod','defaultBudgetPlanId','startDate','rolloverEnabled'];
+const SYNC_KEYS = [...PREF_KEYS,'gh_token','gh_gist_id','gh_pending_gist_id','txs','deletedIds','cats','budgets','recurring','rollover','paymentMethods','budgetPlans','pending','pendingDone','pendingOn','settingsMod','lastGhSync','lastReconcile','workerKey','workerKeyMod','cloudUid'];
 const Cloud = {
   user: null, _unsub: [], _remoteDirty: true, _lastSaved: null,
   init() {
     firebase.initializeApp(FIREBASE_CONFIG);
     this.auth = firebase.auth(); this.db = firebase.firestore();
-    ['gh_token','gh_gist_id','gh_pending_gist_id'].forEach(k => localStorage.removeItem(k));   // old GitHub credentials
     // If this account was deleted on another device, wipe this one too
     const old = DB.get('cloudUid', null);
     if (old) this.db.collection(DELETED_COL).doc(old).get().then(d => { if (d.exists) this.wipeLocal(); }).catch(() => {});
@@ -948,7 +960,7 @@ const Cloud = {
     this._unsub.push(this._ref(PENDING_COL).onSnapshot(s => {
       if (s.exists) { DB.set('pendingOn', true); App._pendingPull(true); }
     }, () => {}));
-    App._syncTick(true);
+    App._syncTick(true); this._autoImport();
   },
   // Store data gzipped when the browser supports it (keeps well under Firestore's 1 MB per document)
   async _encode(o) {
@@ -980,6 +992,7 @@ const Cloud = {
       rollover:  DB.get('rollover', {}),
       paymentMethods: DB.get('paymentMethods', DEFAULT_PAYMENT_METHODS),
       budgetPlans:    DB.get('budgetPlans', []),
+      prefs: Object.fromEntries(PREF_KEYS.map(k => [k, DB.get(k, null)]).filter(([, v]) => v !== null)),
     };
   },
 
@@ -994,6 +1007,7 @@ const Cloud = {
     DB.set('rollover',  data.rollover  || {});
     DB.set('paymentMethods', data.paymentMethods || DEFAULT_PAYMENT_METHODS);
     if (data.budgetPlans?.length) DB.set('budgetPlans', data.budgetPlans);
+    Object.entries(data.prefs || {}).forEach(([k, v]) => PREF_KEYS.includes(k) && DB.set(k, v));
     return true;
   },
 
@@ -1025,6 +1039,11 @@ const Cloud = {
     this._remoteDirty = false;
     const remote = await this._read();
     if (!remote) { await this.push(); return { changed: false }; } // first sync
+    return this._merge(remote);
+  },
+
+  // Merge a remote copy (cloud, or an old GitHub gist when forceSettings) into this device, then save if needed
+  async _merge(remote, forceSettings) {
     // Deletions: union, newest timestamp wins
     const mergedDeleted = { ...(remote.deletedIds || {}) };
     Object.entries(DB.get('deletedIds', {})).forEach(([id, ts]) => { if (!mergedDeleted[id] || ts > mergedDeleted[id]) mergedDeleted[id] = ts; });
@@ -1044,13 +1063,18 @@ const Cloud = {
     // Settings: newest edit wins (falls back to save time for older data)
     const rMod = remote._settingsMod || '', lMod = DB.get('settingsMod', '');
     const oldLogic = remote._saved && (!DB.get('lastGhSync', null) || new Date(remote._saved) > new Date(DB.get('lastGhSync')));
-    const remoteWins = rMod ? rMod > lMod : oldLogic;
+    const remoteWins = forceSettings || (rMod ? rMod > lMod : oldLogic);
     if (remoteWins) {
       const keys = [['cats','cats'],['budgets','budgets'],['recurring','recurring'],['rollover','rollover'],['paymentMethods','paymentMethods'],['budgetPlans','budgetPlans']];
-      keys.forEach(([k, rk]) => { if (remote[rk] !== undefined && JSON.stringify(DB.get(k, null)) !== JSON.stringify(remote[rk])) { DB.set(k, remote[rk]); settingsChanged = true; } });
+      keys.forEach(([k, rk]) => { if (rk === 'budgetPlans' && !remote[rk]?.length) return; if (remote[rk] !== undefined && JSON.stringify(DB.get(k, null)) !== JSON.stringify(remote[rk])) { DB.set(k, remote[rk]); settingsChanged = true; } });
       if (rMod) DB.set('settingsMod', rMod);
     } else if (lMod > rMod) settingsPush = true;
 
+    PREF_KEYS.forEach(k => {
+      const rv = remote.prefs?.[k], lv = DB.get(k, null);
+      if (rv != null && (lv === null || (remoteWins && JSON.stringify(rv) !== JSON.stringify(lv)))) { DB.set(k, rv); settingsChanged = true; }
+      else if (lv !== null && rv == null) settingsPush = true;
+    });
     const lr = DB.get('lastReconcile', null), rr = remote.lastReconcile || null;
     if (rr && (!lr || rr.at > lr.at)) DB.set('lastReconcile', rr); else if (lr && (!rr || lr.at > rr.at)) settingsPush = true;
     // Shared auto-logging key: newest wins; on a tie the smaller string wins so devices converge
@@ -1060,6 +1084,35 @@ const Cloud = {
     if (needPush || settingsPush) await this.push();
     else DB.set('lastGhSync', new Date().toISOString());
     return { changed: changedLocal || settingsChanged };
+  },
+
+  // ── One-time import from the old GitHub Gist storage ──
+  async importGist(token, gistId) {
+    if (!this.creds()) throw new Error('Not signed in');
+    const H = { Authorization: `Bearer ${token}`, 'X-GitHub-Api-Version': '2022-11-28' };
+    const api = async u => { const r = await fetch(u, { headers: H, cache: 'no-store' }); if (r.status === 401) throw new Error('GitHub rejected that token.'); if (!r.ok) throw new Error('GitHub error ' + r.status); return r.json(); };
+    if (!gistId) {
+      const list = await api('https://api.github.com/gists?per_page=100');
+      const g = list.find(x => x.files?.['spendly-data.json']);
+      if (!g) throw new Error('No Spendly data found in that GitHub account.');
+      gistId = g.id;
+    }
+    const gist = await api('https://api.github.com/gists/' + gistId);
+    const f = gist.files?.['spendly-data.json'];
+    if (!f) throw new Error('That gist has no Spendly data.');
+    let raw = f.content;
+    if (f.truncated) raw = await (await fetch(f.raw_url)).text();
+    const remote = JSON.parse(raw);
+    if (!remote || (remote._v !== 2 && remote._v !== 3)) throw new Error('Unrecognised data format.');
+    await this._merge(remote, true);
+    ['gh_token','gh_gist_id'].forEach(k => localStorage.removeItem(k));
+    return { txs: (remote.txs || []).length, plans: (remote.budgetPlans || []).length };
+  },
+  // Devices that still hold the old GitHub credentials migrate on their own at first sign-in
+  async _autoImport() {
+    const tk = DB.get('gh_token', null), id = DB.get('gh_gist_id', null);
+    if (!tk) return;
+    try { const r = await this.importGist(tk, id); App.renderView(App.s.view); App.toast(`Imported ${r.txs} charges from GitHub ✓`); } catch (e) { console.warn('Auto import:', e.message); }
   },
 
   // ── Account ──
@@ -2219,6 +2272,8 @@ const App = {
   },
 
   _updateSyncDot() {
+    const ab = document.getElementById('hdr-acct-btn'), u = Cloud.user;
+    if (ab) { ab.textContent = ((u?.displayName || u?.email || '?')[0] || '?').toUpperCase(); ab.onclick = () => this._buildGitHubSetup(); }
     const dot = document.getElementById('sync-dot');
     if (dot) dot.style.display = Cloud.creds()?.uid ? '' : 'none';
   },
@@ -3521,6 +3576,8 @@ const App = {
 
     main.innerHTML=`<div class="view">
       <div class="view-title">Settings</div>
+      ${(() => { const u = Cloud.user; if (!u) return ''; const n = u.displayName || 'Your account', e2 = x => String(x||'').replace(/&/g,'&amp;').replace(/</g,'&lt;');
+        return `<div class="group" style="margin-bottom:12px;"><div class="set-item" id="s-profile" style="cursor:pointer;padding:14px;"><div style="width:52px;height:52px;border-radius:50%;background:var(--blue);color:#fff;font-size:22px;font-weight:800;display:flex;align-items:center;justify-content:center;flex-shrink:0;">${e2((n[0]||'?').toUpperCase())}</div><div style="flex:1;min-width:0;margin-left:12px;"><div style="font-size:17px;font-weight:700;">${e2(n)}</div><div style="font-size:13px;color:var(--t2);overflow:hidden;text-overflow:ellipsis;">${e2(u.email)}</div><div style="font-size:12px;color:var(--t3);margin-top:2px;">Account, password &amp; sync</div></div><span style="color:var(--t3);font-size:18px;">›</span></div></div>`; })()}
 
       <div class="setup-card" id="s-setup-card" style="margin:0 0 12px;"><div class="sc-title">🧭 First-time setup</div><div class="sc-sub">Step-by-step walkthroughs with screenshots.</div>${this._walkButtons()}</div>
       <div class="group" style="margin-bottom:12px;">
@@ -3573,9 +3630,9 @@ const App = {
       <div class="section-lbl">Sync &amp; Backup</div>
       <div class="group" style="margin-bottom:8px;">
         <div class="set-item" id="s-gh-setup">
-          <div class="set-icon" style="background:var(--blue);" id="gh-status-icon">👤</div>
+          <div class="set-icon" style="background:var(--blue);" id="gh-status-icon">☁️</div>
           <div style="flex:1;">
-            <div class="set-name" id="gh-status-name">Account</div>
+            <div class="set-name" id="gh-status-name">Cloud Sync</div>
             <div style="font-size:12px;color:var(--t2);margin-top:1px;" id="gh-status-sub">Profile, password &amp; sync</div>
           </div>
           <span style="color:var(--t3);font-size:12px;">›</span>
@@ -3683,11 +3740,12 @@ const App = {
     if (creds?.uid) {
       const el = document.getElementById('gh-status-name');
       const sub = document.getElementById('gh-status-sub');
-      if (el) el.textContent = Cloud.user.displayName || 'Account';
-      if (sub) sub.textContent = `${Cloud.user.email} · synced ${Cloud.lastSync().toLowerCase()}`;
-      const ic = document.getElementById('gh-status-icon'); if (ic) ic.textContent = (Cloud.user.displayName || Cloud.user.email)[0].toUpperCase();
+      if (el) el.textContent = '✅ Cloud Sync on';
+      if (sub) sub.textContent = `Last sync: ${Cloud.lastSync()}`;
+      const ic = document.getElementById('gh-status-icon'); if (ic) ic.textContent = '☁️';
     }
     document.getElementById('s-gh-setup').onclick = () => this._buildGitHubSetup();
+    const pr = document.getElementById('s-profile'); if (pr) pr.onclick = () => this._buildGitHubSetup();
 
     document.getElementById('s-email').onclick = ()=>this._emailBackup();
     document.getElementById('exp-csv').onclick  = ()=>this._exportCSV();
@@ -4074,25 +4132,28 @@ const App = {
     const row = (id, bg, icon, name, sub, red) => `<div class="set-item" id="${id}" style="cursor:pointer;"><div class="set-icon" style="background:${bg};">${icon}</div><div style="flex:1;min-width:0;"><div class="set-name"${red?' style="color:var(--red);"':''}>${name}</div>${sub?`<div style="font-size:12px;color:var(--t2);overflow:hidden;text-overflow:ellipsis;">${sub}</div>`:''}</div>${red?'':'<span style="color:var(--t3);font-size:12px;">›</span>'}</div>`;
     const name = u.displayName || 'Add your name', initial = (u.displayName || u.email || '?')[0].toUpperCase();
     main.innerHTML = `<div class="view" id="acct-screen">
-      <div style="display:flex;align-items:center;gap:10px;padding:20px 16px 12px;"><button class="hdr-btn" id="ac-back">‹</button><div class="view-title" style="padding:0;">Account</div></div>
+      <div style="display:flex;align-items:center;gap:10px;padding:20px 16px 12px;"><button id="ac-back" style="border:none;background:none;color:var(--blue);font-size:16px;font-weight:600;padding:4px 0;">‹ Settings</button></div>
+      <div class="view-title" style="padding:0 16px 8px;">Account</div>
       <div style="display:flex;flex-direction:column;align-items:center;padding:4px 16px 18px;">
         <div style="width:72px;height:72px;border-radius:50%;background:var(--blue);color:#fff;font-size:30px;font-weight:800;display:flex;align-items:center;justify-content:center;">${esc(initial)}</div>
         <div style="font-size:20px;font-weight:800;margin-top:10px;">${esc(name)}</div>
         <div style="font-size:13px;color:var(--t2);">${esc(u.email)}</div>
+        <div style="font-size:12px;color:var(--green);margin-top:6px;">✅ Synced · ${Cloud.lastSync()}</div>
       </div>
-      <div class="section-lbl">Account Info</div>
+      <div class="section-lbl">Profile</div>
       <div class="group" style="margin-bottom:8px;">
         ${row('ac-name','var(--indigo)','👤','Name', esc(name))}
         ${row('ac-email','var(--teal)','✉️','Email', esc(u.email) + ' · ✅ verified')}
       </div>
-      <div class="section-lbl">Security</div>
+      <div class="section-lbl">Sign-in &amp; Security</div>
       <div class="group" style="margin-bottom:8px;">
         ${row('ac-pw','var(--orange,#ff9500)','🔑','Change Password','')}
         ${row('ac-reset','var(--t3)','📧','Email Me a Reset Link','If you forgot your current password')}
       </div>
-      <div class="section-lbl">Sync</div>
+      <div class="section-lbl">Sync &amp; Data</div>
       <div class="group" style="margin-bottom:8px;">
         ${row('gh-sync-now','var(--blue)','🔄','Sync Now','Last sync: ' + Cloud.lastSync())}
+        ${row('gh-import','var(--orange,#ff9500)','📥','Import from Old GitHub Sync','Bring over data from before the Firebase move')}
         ${row('gh-pull','var(--indigo)','⬇️','Pull from Cloud','Replace this device’s data with the cloud copy')}
         ${row('gh-push','var(--teal)','⬆️','Push to Cloud','Replace the cloud copy with this device’s data')}
         ${row('gh-guide','var(--green)','📖','How Sync Works','')}
@@ -4118,6 +4179,9 @@ const App = {
       if (f.n !== f.n2) throw new Error('New passwords don’t match.'); await Cloud.changePassword(f.c, f.n); return 'Password changed ✓'; });
     $('ac-reset').onclick = () => run('Sending…', async () => { await Cloud.resetPassword(u.email); status('✅ Reset link sent to ' + esc(u.email)); });
     $('gh-sync-now').onclick = () => run('Syncing…', async () => { await Cloud.sync(); this.renderView(this.s.view); this._buildGitHubSetup(); this.toast('Synced ✓'); });
+    $('gh-import').onclick = () => this._acctForm('Import from GitHub', 'Enter the GitHub token you used for Spendly sync. Charges, categories, budgets and budget plans are merged in. Gist ID is optional.',
+      [['t','password','GitHub token','','off'],['g','text','Gist ID (optional)','','off']], async f => {
+      if (!f.t) throw new Error('Paste your GitHub token.'); const r = await Cloud.importGist(f.t, f.g); this.renderView(this.s.view); return `Imported ${r.txs} charges and ${r.plans} budget plans ✓`; });
     $('gh-pull').onclick = () => { if (confirm('This will overwrite your local data with the cloud copy. Continue?')) run('Pulling…', async () => { await Cloud.pull(); this._buildGitHubSetup(); this.toast('Pulled from cloud ✓'); }); };
     $('gh-push').onclick = () => run('Pushing…', async () => { await Cloud.push(); status('✅ Pushed successfully!'); });
     $('ac-out').onclick = () => { if (confirm('Sign out? Your data is saved to the cloud and removed from this device.')) run('Saving and signing out…', () => Cloud.signOut()); };

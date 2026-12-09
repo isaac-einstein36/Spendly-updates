@@ -895,7 +895,7 @@ export default {
 // ============================================================
 
 // ── Version ──────────────────────────────────────────────────
-const CURRENT_VERSION = '2.4.0';
+const CURRENT_VERSION = '2.5.0';
 // Where the in-app feedback form sends email. Put your address between the quotes.
 const FEEDBACK_EMAIL = '';
 
@@ -1141,12 +1141,51 @@ const Cloud = {
     if (name) await c.user.updateProfile({ displayName: name });
     await c.user.sendEmailVerification();
   },
-  async _reauth(pw) { await this.user.reauthenticateWithCredential(firebase.auth.EmailAuthProvider.credential(this.user.email, pw)); },
+  async _reauth(pw) {
+    try { await this.user.reauthenticateWithCredential(firebase.auth.EmailAuthProvider.credential(this.user.email, pw)); }
+    catch (e) {
+      if (e.code !== 'auth/multi-factor-auth-required') throw e;
+      const M = await this._M(); this._mfa = { M, resolver: M.getMultiFactorResolver(this.auth._delegate, e) };
+      const code = (prompt('Enter the 6-digit code from your authenticator app') || '').trim(); if (!code) throw new Error('Cancelled');
+      await this._resolve(code);
+    }
+  },
   async updateName(name) { await this.user.updateProfile({ displayName: name }); },
   async changePassword(cur, next) { await this._reauth(cur); await this.user.updatePassword(next); },
   // Sends a link to the new address; the email only changes once they tap it
   async changeEmail(cur, email) { await this._reauth(cur); await this.user.verifyBeforeUpdateEmail(email); },
-  async signIn(email, pw) { await this.auth.signInWithEmailAndPassword(email, pw); },
+  // Two-step verification uses Firebase's TOTP support, which only ships in the modular SDK
+  async _M() { return this._mod || (this._mod = await import('https://www.gstatic.com/firebasejs/10.12.2/firebase-auth.js')); },
+  async signIn(email, pw) {
+    try { await this.auth.signInWithEmailAndPassword(email, pw); }
+    catch (e) {
+      if (e.code !== 'auth/multi-factor-auth-required') throw e;
+      const M = await this._M(); this._mfa = { M, resolver: M.getMultiFactorResolver(this.auth._delegate, e) };
+      const err = new Error('Enter your authenticator code'); err.code = 'mfa-required'; throw err;
+    }
+  },
+  async _resolve(code) {
+    const { M, resolver } = this._mfa, hint = resolver.hints.find(h => h.factorId === 'totp') || resolver.hints[0];
+    await resolver.resolveSignIn(M.TotpMultiFactorGenerator.assertionForSignIn(hint.uid, code)); this._mfa = null;
+  },
+  signInMfa(code) { if (!this._mfa) throw new Error('Start again: enter your email and password first.'); return this._resolve(code); },
+  mfaOn() { return (this.user?.multiFactor?.enrolledFactors || []).length > 0; },
+  async mfaStart(pw) {
+    await this._reauth(pw);
+    const M = await this._M(), mu = M.multiFactor(this.user._delegate);
+    this._secret = await M.TotpMultiFactorGenerator.generateSecret(await mu.getSession());
+    return { key: this._secret.secretKey, url: this._secret.generateQrCodeUrl(this.user.email, 'Spendly') };
+  },
+  async mfaFinish(code) {
+    const M = await this._M();
+    await M.multiFactor(this.user._delegate).enroll(M.TotpMultiFactorGenerator.assertionForEnrollment(this._secret, code), 'Authenticator app');
+    this._secret = null; await this.user.reload(); this.user = this.auth.currentUser;
+  },
+  async mfaRemove(pw) {
+    await this._reauth(pw);
+    const M = await this._M(); await M.multiFactor(this.user._delegate).unenroll(this.user.multiFactor.enrolledFactors[0].uid);
+    await this.user.reload(); this.user = this.auth.currentUser;
+  },
   async resendVerify() { await this.user.sendEmailVerification(); },
   // After the user taps the emailed link: refresh so the token carries email_verified
   async checkVerified() {
@@ -1183,6 +1222,8 @@ const Cloud = {
       'auth/missing-password': 'Type your password.', 'auth/too-many-requests': 'Too many tries. Wait a few minutes, then try again.',
       'auth/network-request-failed': 'No internet connection. Try again when you’re online.', 'unavailable': 'No internet connection. Try again when you’re online.',
       'auth/requires-recent-login': 'For your security, sign out and back in, then try again.',
+      'auth/invalid-verification-code': 'That code is wrong or expired. Try the newest one.', 'auth/code-expired': 'That code expired. Try the newest one.', 'auth/second-factor-already-in-use': 'Two-step is already on.',
+      'auth/operation-not-allowed': 'Two-step isn’t enabled for this project yet. Turn on TOTP in Firebase → Authentication → Sign-in method → Advanced.', 'auth/unsupported-first-factor': 'Verify your email first.',
       'permission-denied': 'Access denied. Make sure your email is verified, then try again.',
     };
     return map[c] || (/Failed to fetch|NetworkError|Load failed|offline/i.test(m) ? 'No internet connection. Try again when you’re online.' : m);
@@ -1680,7 +1721,7 @@ const App = {
     const synced = !!Cloud.creds()?.uid, inbox = !!Pending.gid();
     const hub = () => {
       ov.innerHTML = `<div class="quick-add-sheet" style="max-height:88vh;overflow-y:auto;">
-        <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:12px;"><div style="font-size:18px;font-weight:800;">Setup Guide</div><button id="g-x" style="border:none;background:var(--bg);width:28px;height:28px;border-radius:50%;">✕</button></div>
+        <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:12px;"><div style="font-size:18px;font-weight:800;">Setup Guide</div><span style="display:flex;gap:8px;align-items:center;"><button class="g-tab" style="border:none;background:none;color:var(--blue);font-weight:600;font-size:13px;">↗ New tab</button><button id="g-x" style="border:none;background:var(--bg);width:28px;height:28px;border-radius:50%;">✕</button></span></div>
         <div style="font-size:13px;color:var(--t2);margin-bottom:12px;line-height:1.5;">Pick a topic. You can come back here any time from <strong>Settings → Setup Guide</strong>.</div>
         ${guides.map(g=>{ const ok = (g.id==='sync'&&synced)||(g.id==='autolog'&&inbox);
           return `<div class="g-row" data-g="${g.id}" style="display:flex;align-items:center;gap:12px;background:var(--bg);border-radius:var(--r);padding:12px;margin-bottom:8px;cursor:pointer;">
@@ -1688,6 +1729,7 @@ const App = {
           <div style="font-size:12px;font-weight:700;color:${ok?'var(--green)':'var(--t3)'};">${ok?'✅ Done':'›'}</div></div>`; }).join('')}
         <button id="g-tour" style="width:100%;margin-top:6px;padding:12px;border-radius:var(--r);background:none;border:1px solid var(--border2);color:var(--t1);font-weight:600;">🎬 Replay the welcome tour</button></div>`;
       ov.querySelector('#g-x').onclick = close;
+      ov.querySelector('.g-tab').onclick = () => window.open('help.html', '_blank');
       ov.querySelectorAll('.g-row').forEach(r => r.onclick = () => run(guides.find(g=>g.id===r.dataset.g), 0));
       ov.querySelector('#g-tour').onclick = () => { close(); DB.set('onboardingDone', false); this._showOnboarding(); };
     };
@@ -1710,7 +1752,7 @@ const App = {
     const run = (g, i) => {
       const st = g.steps[i], last = i === g.steps.length-1;
       ov.innerHTML = `<div class="quick-add-sheet" style="max-height:88vh;overflow-y:auto;">
-        <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:4px;"><button id="g-hub" style="border:none;background:none;color:var(--blue);font-weight:600;">‹ All guides</button><button id="g-x" style="border:none;background:var(--bg);width:28px;height:28px;border-radius:50%;">✕</button></div>
+        <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:4px;"><button id="g-hub" style="border:none;background:none;color:var(--blue);font-weight:600;">‹ All guides</button><span style="display:flex;gap:8px;align-items:center;"><button class="g-tab" style="border:none;background:none;color:var(--blue);font-weight:600;font-size:13px;">↗ New tab</button><button id="g-x" style="border:none;background:var(--bg);width:28px;height:28px;border-radius:50%;">✕</button></span></div>
         <div style="font-size:12px;color:var(--t3);font-weight:700;margin:6px 0 2px;">${g.icon} ${g.title.toUpperCase()} · STEP ${i+1} OF ${g.steps.length}</div>
         <div style="font-size:20px;font-weight:800;margin-bottom:10px;">${st.t}</div>
         <div style="font-size:15px;color:var(--t2);line-height:1.65;margin-bottom:14px;">${st.b}</div>
@@ -1720,6 +1762,7 @@ const App = {
           ${i>0?'<button id="g-back" style="flex:1;padding:13px;border-radius:var(--r);background:var(--bg);border:none;font-weight:600;color:var(--t1);">Back</button>':''}
           <button id="g-next" style="flex:2;padding:13px;border-radius:var(--r);background:var(--blue);color:#fff;border:none;font-weight:700;">${last?'Done':'Next'}</button></div></div>`;
       ov.querySelector('#g-x').onclick = close;
+      ov.querySelector('.g-tab').onclick = () => { window.open(`help.html#${g.id}-${i+1}`, '_blank'); close(); };
       ov.querySelector('#g-hub').onclick = hub;
       ov.querySelectorAll('.g-act').forEach(b => b.onclick = () => act(st.acts[+b.dataset.k].act));
       ov.querySelectorAll('.g-imgs img').forEach(im => im.onclick = () => this._zoomImg(im.src));
@@ -3602,6 +3645,7 @@ const App = {
       <div class="setup-card" id="s-setup-card" style="margin:0 0 12px;"><div class="sc-title">🧭 First-time setup</div><div class="sc-sub">Step-by-step walkthroughs with screenshots.</div>${this._walkButtons()}</div>
       <div class="group" style="margin-bottom:12px;">
         <div class="set-item" id="guide-open" style="cursor:pointer;"><div class="set-icon" style="background:var(--blue);">📖</div><div style="flex:1;"><div class="set-name">Setup Guide &amp; Help</div><div style="font-size:12px;color:var(--t2);">Sync, auto-logging, statements — step by step</div></div></div>
+        <div class="set-item" id="help-open" style="cursor:pointer;"><div class="set-icon" style="background:var(--indigo);">🌐</div><div style="flex:1;"><div class="set-name">Help Center</div><div style="font-size:12px;color:var(--t2);">All guides in a separate tab, so you can follow along</div></div></div>
         <div class="set-item" id="fb-open" style="cursor:pointer;"><div class="set-icon" style="background:var(--green);">✉️</div><div style="flex:1;"><div class="set-name">Send Feedback</div><div style="font-size:12px;color:var(--t2);">Comment, suggestion or bug report</div></div></div>
       </div>
 
@@ -3783,6 +3827,7 @@ const App = {
     document.getElementById('pend-open').onclick = ()=>this._openPending();
     document.getElementById('fmt-open').onclick = ()=>this._openFormats('');
     document.getElementById('guide-open').onclick = ()=>this._openGuide();
+    document.getElementById('help-open').onclick = ()=>window.open('help.html','_blank');
     document.getElementById('fb-open').onclick = ()=>this._openFeedback();
     this._bindWalk(document.getElementById('s-setup-card'));
     document.getElementById('recon-open').onclick = ()=>document.getElementById('recon-file').click();
@@ -4166,7 +4211,7 @@ const App = {
       return;
     }
     g.classList.remove('off');
-    mode = u ? 'verify' : (mode || this._gateMode || 'signin'); this._gateMode = mode;
+    mode = u ? 'verify' : (mode || this._gateMode || 'signin'); if (mode === 'mfa' && !Cloud._mfa) mode = 'signin'; this._gateMode = mode;
     const esc = x => String(x||'').replace(/&/g,'&amp;').replace(/</g,'&lt;');
     const head = (title, sub) => `<div class="ag-logo">💸</div><div class="ag-title">${title}</div><div class="ag-sub">${sub}</div>`;
     const body = {
@@ -4190,6 +4235,11 @@ const App = {
         <div class="ag-msg" id="ag-msg"></div>
         <button class="btn-full" id="ag-go">Send Reset Link</button>
         <button class="ag-link" data-m="signin">‹ Back to sign in</button>`,
+      mfa: head('Two-step verification', 'Enter the 6-digit code from your authenticator app.') + `
+        <input class="fi" id="ag-code" type="text" inputmode="numeric" autocomplete="one-time-code" maxlength="6" placeholder="123456" style="text-align:center;letter-spacing:6px;font-size:22px;">
+        <div class="ag-msg" id="ag-msg"></div>
+        <button class="btn-full" id="ag-go">Verify</button>
+        <button class="ag-link" data-m="signin">‹ Back to sign in</button>`,
       verify: head('Verify your email', `We sent a link to <strong>${esc(u?.email)}</strong>. Tap it, then come back here. Check spam if you don’t see it.`) + `
         <div class="ag-msg" id="ag-msg"></div>
         <button class="btn-full" id="ag-go">I’ve verified my email</button>
@@ -4203,7 +4253,8 @@ const App = {
     g.querySelectorAll('[data-m]').forEach(b => b.onclick = () => this._gate(b.dataset.m));
     g.querySelectorAll('.fi').forEach(i => i.onkeydown = e => { if (e.key === 'Enter') $('ag-go').click(); });
     $('ag-go').onclick = () => run({
-      signin: () => Cloud.signIn(v('ag-email'), $('ag-pw').value),
+      signin: async () => { try { await Cloud.signIn(v('ag-email'), $('ag-pw').value); } catch (e) { if (e.code === 'mfa-required') { this._gate('mfa'); return; } throw e; } },
+      mfa: () => Cloud.signInMfa(v('ag-code')),
       signup: async () => {
         if (!v('ag-name')) throw new Error('Type your name.');
         if ($('ag-pw').value !== $('ag-pw2').value) throw new Error('Passwords don’t match.');
@@ -4240,6 +4291,7 @@ const App = {
       <div class="section-lbl">Sign-in &amp; Security</div>
       <div class="group" style="margin-bottom:8px;">
         ${row('ac-pw','var(--orange,#ff9500)','🔑','Change Password','')}
+        ${row('ac-2fa','var(--green)','🛡️','Two-Step Verification', Cloud.mfaOn() ? '✅ On · authenticator app' : 'Off · add an extra sign-in code')}
         ${row('ac-reset','var(--t3)','📧','Email Me a Reset Link','If you forgot your current password')}
       </div>
       <div class="section-lbl">Sync &amp; Data</div>
@@ -4269,6 +4321,9 @@ const App = {
     $('ac-pw').onclick = () => this._acctForm('Change Password', 'Use at least 6 characters. Your other devices stay signed in.',
       [['c','password','Current password','','current-password'],['n','password','New password','','new-password'],['n2','password','Confirm new password','','new-password']], async f => {
       if (f.n !== f.n2) throw new Error('New passwords don’t match.'); await Cloud.changePassword(f.c, f.n); return 'Password changed ✓'; });
+    $('ac-2fa').onclick = () => Cloud.mfaOn()
+      ? this._acctForm('Turn Off Two-Step', 'Type your password to remove the authenticator app from your account.', [['p','password','Password','','current-password']], async f => { await Cloud.mfaRemove(f.p); return 'Two-step turned off'; }, 'Turn Off')
+      : this._acctForm('Two-Step Verification', 'Adds a 6-digit code from an authenticator app to every sign-in. Type your password to begin.', [['p','password','Password','','current-password']], async f => { const s = await Cloud.mfaStart(f.p); setTimeout(() => this._mfaSetup(s), 50); return ''; }, 'Continue');
     $('ac-reset').onclick = () => run('Sending…', async () => { await Cloud.resetPassword(u.email); status('✅ Reset link sent to ' + esc(u.email)); });
     $('gh-sync-now').onclick = () => run('Syncing…', async () => { await Cloud.sync(); this.renderView(this.s.view); this._buildGitHubSetup(); this.toast('Synced ✓'); });
     $('gh-import').onclick = () => this._acctForm('Import from GitHub', 'Enter the GitHub token you used for Spendly sync. Charges, categories, budgets and budget plans are merged in. Gist ID is optional.',
@@ -4281,6 +4336,27 @@ const App = {
       if (!confirm('Delete your account? This erases your cloud data and wipes Spendly on every signed-in device. Export a CSV backup first if you want one.')) return;
       this._acctForm('Delete Account', 'This can’t be undone. Type your password to confirm.', [['p','password','Password','','current-password']],
         async f => { await Cloud.deleteAccount(f.p); return ''; }, 'Delete Account Forever');
+    };
+  },
+  // Show the QR / key and confirm with the first code
+  _mfaSetup(s) {
+    const ov = document.createElement('div'); ov.className = 'quick-add-overlay';
+    ov.innerHTML = `<div class="quick-add-sheet"><div style="font-size:18px;font-weight:800;">Add authenticator app</div>
+      <div style="font-size:13px;color:var(--t2);margin:6px 0 10px;line-height:1.5;">1. Scan this code with 1Password, Google Authenticator, Authy or Apple Passwords.<br>2. Type the 6-digit code it shows.</div>
+      <div id="mf-qr" style="display:flex;justify-content:center;background:#fff;border-radius:12px;padding:10px;"></div>
+      <div style="font-size:12px;color:var(--t2);margin:10px 0 4px;">Can’t scan? Use this key (save it somewhere safe):</div>
+      <div id="mf-key" style="font:13px/1.4 ui-monospace,monospace;word-break:break-all;background:var(--bg);border-radius:10px;padding:8px;cursor:pointer;">${s.key}</div>
+      <input class="fi" id="mf-code" type="text" inputmode="numeric" autocomplete="one-time-code" maxlength="6" placeholder="6-digit code" style="margin-top:10px;text-align:center;letter-spacing:4px;">
+      <div id="mf-msg" style="font-size:13px;color:var(--red);min-height:18px;margin-top:8px;"></div>
+      <button class="btn-full" id="mf-go">Turn On</button><button class="btn-full" id="mf-x" style="background:var(--bg);color:var(--t2);border:1px solid var(--border2);">Cancel</button></div>`;
+    document.body.appendChild(ov);
+    const draw = () => { try { const q = qrcode(0, 'M'); q.addData(s.url); q.make(); ov.querySelector('#mf-qr').innerHTML = q.createSvgTag(4, 0); } catch { ov.querySelector('#mf-qr').innerHTML = `<a href="${s.url}" style="padding:14px;font-weight:700;">Open in authenticator app</a>`; } };
+    if (window.qrcode) draw(); else { const sc = document.createElement('script'); sc.src = 'https://cdnjs.cloudflare.com/ajax/libs/qrcode-generator/1.4.4/qrcode.min.js'; sc.onload = draw; sc.onerror = draw; document.head.appendChild(sc); }
+    ov.querySelector('#mf-key').onclick = () => this._copy(s.key, 'Key copied');
+    ov.querySelector('#mf-x').onclick = () => ov.remove();
+    ov.querySelector('#mf-go').onclick = async () => {
+      try { await Cloud.mfaFinish(ov.querySelector('#mf-code').value.trim()); ov.remove(); this.toast('Two-step verification is on ✓'); if (document.getElementById('acct-screen')) this._buildGitHubSetup(); }
+      catch (e) { ov.querySelector('#mf-msg').textContent = Cloud.friendly(e); }
     };
   },
   // Small form sheet for account changes. submit(values) returns a success toast.

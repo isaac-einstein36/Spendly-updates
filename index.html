@@ -1,4 +1,4 @@
-<!DOCTYPE html> 
+<!DOCTYPE html>
 <html lang="en">
 <head>
 <meta charset="UTF-8">
@@ -450,6 +450,20 @@ input,select,textarea{font-family:inherit}
   margin-top:12px;transition:opacity .15s;
 }
 .btn-full:active{opacity:.82}
+/* Sign-in gate */
+#auth-gate{position:fixed;inset:0;z-index:10000;background:var(--bg);overflow-y:auto;display:flex;justify-content:center;
+  padding:calc(env(safe-area-inset-top,0px) + 40px) 20px calc(env(safe-area-inset-bottom,0px) + 24px)}
+#auth-gate.off{display:none}
+.ag-box{width:100%;max-width:380px}
+.ag-logo{font-size:44px;text-align:center}
+.ag-title{font-size:26px;font-weight:800;text-align:center;margin:6px 0 4px;color:var(--t1)}
+.ag-sub{font-size:14px;color:var(--t2);text-align:center;line-height:1.5;margin-bottom:22px}
+.ag-box .fi{margin-top:10px}
+.ag-msg{font-size:13px;color:var(--red);min-height:18px;margin-top:10px;line-height:1.5}
+.ag-msg.ok{color:var(--green)}
+.ag-link{display:block;margin:14px auto 0;border:none;background:none;color:var(--blue);font-weight:600;font-size:14px}
+.ag-alt{background:var(--card,#fff)!important;color:var(--blue)!important;border:1px solid var(--border2)}
+
 .btn-del{
   padding:14px 16px;border-radius:var(--r);
   background:rgba(255,59,48,.08);border:1px solid rgba(255,59,48,.2);
@@ -774,6 +788,9 @@ input,select,textarea{font-family:inherit}
   <div class="splash-bar"><div class="splash-bar-fill"></div></div>
 </div>
 
+<!-- Sign-in gate: covers the app until a verified account is signed in -->
+<div id="auth-gate"><div class="ag-box"><div class="ag-logo">💸</div><div class="ag-title">Spendly</div><div class="ag-sub">Loading…</div></div></div>
+
 <!-- App -->
 <div id="app" class="hidden">
   <header class="hdr">
@@ -866,7 +883,7 @@ export default {
 // ============================================================
 
 // ── Version ──────────────────────────────────────────────────
-const CURRENT_VERSION = '2.0.0';
+const CURRENT_VERSION = '2.1.0';
 // Where the in-app feedback form sends email. Put your address between the quotes.
 const FEEDBACK_EMAIL = '';
 
@@ -909,7 +926,10 @@ const Cloud = {
     if (old) this.db.collection(DELETED_COL).doc(old).get().then(d => { if (d.exists) this.wipeLocal(); }).catch(() => {});
     this.auth.onAuthStateChanged(u => {
       this.user = u; this._stop();
+      const prev = DB.get('cloudUid', null);
+      if (u && prev && prev !== u.uid) this.clearLocal();   // a different account: never mix their data
       if (u) DB.set('cloudUid', u.uid);
+      App._gate();
       if (this.creds()) this._start();
       App._updateSyncDot(); if (App._authCb) App._authCb();
     });
@@ -1043,21 +1063,35 @@ const Cloud = {
   },
 
   // ── Account ──
-  async signUp(email, pw) { const c = await this.auth.createUserWithEmailAndPassword(email, pw); await c.user.sendEmailVerification(); },
+  async signUp(email, pw, name) {
+    const c = await this.auth.createUserWithEmailAndPassword(email, pw);
+    if (name) await c.user.updateProfile({ displayName: name });
+    await c.user.sendEmailVerification();
+  },
+  async _reauth(pw) { await this.user.reauthenticateWithCredential(firebase.auth.EmailAuthProvider.credential(this.user.email, pw)); },
+  async updateName(name) { await this.user.updateProfile({ displayName: name }); },
+  async changePassword(cur, next) { await this._reauth(cur); await this.user.updatePassword(next); },
+  // Sends a link to the new address; the email only changes once they tap it
+  async changeEmail(cur, email) { await this._reauth(cur); await this.user.verifyBeforeUpdateEmail(email); },
   async signIn(email, pw) { await this.auth.signInWithEmailAndPassword(email, pw); },
   async resendVerify() { await this.user.sendEmailVerification(); },
   // After the user taps the emailed link: refresh so the token carries email_verified
   async checkVerified() {
     await this.user.reload(); this.user = this.auth.currentUser;
     if (!this.user.emailVerified) return false;
-    await this.user.getIdToken(true); this._stop(); this._start(); App._updateSyncDot(); return true;
+    await this.user.getIdToken(true); this._stop(); this._start(); App._updateSyncDot(); App._gate(); return true;
   },
   async resetPassword(email) { await this.auth.sendPasswordResetEmail(email); },
-  async signOut() { this._stop(); await this.auth.signOut(); },
+  // Save first, then clear this device so the next person to sign in starts clean
+  async signOut() {
+    if (this.creds()) { try { await this.sync(true); } catch { if (!confirm('Couldn’t reach the cloud. Changes made on this device since the last sync will be lost. Sign out anyway?')) return false; } }
+    this._stop(); await this.auth.signOut(); this.clearLocal(); location.reload(); return true;
+  },
+  clearLocal() { SYNC_KEYS.forEach(k => localStorage.removeItem(k)); },
   // Re-check password, leave a marker so other devices wipe themselves, delete cloud data, delete the login
   async deleteAccount(pw) {
     const u = this.user;
-    await u.reauthenticateWithCredential(firebase.auth.EmailAuthProvider.credential(u.email, pw));
+    await this._reauth(pw);
     this._stop();
     await this.db.collection(DELETED_COL).doc(u.uid).set({ at: new Date().toISOString() });
     await Promise.all([this._ref().delete(), this._ref(PENDING_COL).delete()]).catch(() => {});
@@ -1075,6 +1109,7 @@ const Cloud = {
       'auth/weak-password': 'Use a password with at least 6 characters.', 'auth/invalid-email': 'That email address doesn’t look right.',
       'auth/missing-password': 'Type your password.', 'auth/too-many-requests': 'Too many tries. Wait a few minutes, then try again.',
       'auth/network-request-failed': 'No internet connection. Try again when you’re online.', 'unavailable': 'No internet connection. Try again when you’re online.',
+      'auth/requires-recent-login': 'For your security, sign out and back in, then try again.',
       'permission-denied': 'Access denied. Make sure your email is verified, then try again.',
     };
     return map[c] || (/Failed to fetch|NetworkError|Load failed|offline/i.test(m) ? 'No internet connection. Try again when you’re online.' : m);
@@ -1490,9 +1525,9 @@ const App = {
     { id:'sync', icon:'🔄', title:'Sync iPhone & Mac', sub:'About 5 minutes, one time',
       steps:[
         { t:'What this does', b:'Spendly keeps your data in your own <strong>private cloud account</strong>. Any device you sign in on shows the same budget. Nobody else can see it.<br><br>All you need is an email address you can check.' },
-        { t:'Create your account', b:'Go to <strong>Settings → Cloud Sync</strong>, type your email and a password, and tap <strong>Create Account</strong>. Your existing charges are uploaded automatically.', acts:[A('Go to Cloud Sync →','gosync')] },
-        { t:'Verify your email', b:'Open the email from Spendly and tap the link. Then come back and tap <strong>I’ve verified my email</strong>. Syncing starts right away.<br><br>No email? Check spam, or tap <strong>Resend email</strong>.', acts:[A('Go to Cloud Sync →','gosync')] },
-        { t:'Add your second device', b:'On the other device, open Spendly → Settings → Cloud Sync and <strong>Sign In</strong> with the same email and password. Both devices merge their data.<br><br><strong>Tip:</strong> On iPhone, open Spendly in Safari → Share → <strong>Add to Home Screen</strong>. On Mac Safari, File → <strong>Add to Dock</strong>.' },
+        { t:'Create your account', b:'On the sign-in screen, tap <strong>Create an account</strong> and enter your name, email and a password. Your existing charges are uploaded automatically.', acts:[A('Open Account →','gosync')] },
+        { t:'Verify your email', b:'Open the email from Spendly and tap the link. Then come back and tap <strong>I’ve verified my email</strong>. Spendly opens and syncing starts right away.<br><br>No email? Check spam, or tap <strong>Resend email</strong>.', acts:[A('Open Account →','gosync')] },
+        { t:'Add your second device', b:'On the other device, open Spendly and <strong>Sign In</strong> with the same email and password. Both devices merge their data.<br><br><strong>Tip:</strong> On iPhone, open Spendly in Safari → Share → <strong>Add to Home Screen</strong>. On Mac Safari, File → <strong>Add to Dock</strong>.' },
       ]},
     { id:'autolog', icon:'💬', title:'Pending charges: auto-log texts', sub:'About 20 minutes, one time · with screenshots',
       steps:[
@@ -1525,8 +1560,8 @@ const App = {
     { id:'tips', icon:'✨', title:'Everyday tips', sub:'Quick wins',
       steps:[
         { t:'Log fast', b:'Tap <strong>+</strong> for Quick Add. Use <strong>Full Form</strong> for payee, notes and subcategory. When you type a store you’ve used before, the category fills in by itself. Stores with mixed categories (like Costco) are left for you to choose.' },
-        { t:'Stay in sync', b:'Spendly syncs when you open it and after changes. Settings → Cloud Sync → <strong>Sync Now</strong> forces it.' },
-        { t:'Something wrong?', b:'<strong>Sync error:</strong> sign out and back in under Settings → Cloud Sync.<br><strong>Different data on two devices:</strong> both must be signed in with the same email.<br><strong>No pending charges:</strong> check the Shortcut ran and the Worker secrets are correct.' },
+        { t:'Stay in sync', b:'Spendly syncs when you open it and after changes. Settings → Account → <strong>Sync Now</strong> forces it.' },
+        { t:'Something wrong?', b:'<strong>Sync error:</strong> sign out and back in under Settings → Account.<br><strong>Different data on two devices:</strong> both must be signed in with the same email.<br><strong>No pending charges:</strong> check the Shortcut ran and the Worker secrets are correct.' },
       ]},
     ];
   },
@@ -1669,7 +1704,7 @@ const App = {
     ov.innerHTML = `<div class="quick-add-sheet" style="max-height:85vh;overflow-y:auto;">
       <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;"><div style="font-size:16px;font-weight:700;">Pending Charges (${list.length})</div>
       <div style="display:flex;gap:8px;"><button id="pn-all" class="update-btn-later" style="font-size:13px;padding:5px 12px;">Approve all categorized</button><button id="pn-help" style="border:none;background:var(--bg);width:28px;height:28px;border-radius:50%;">?</button><button id="pn-close" style="border:none;background:var(--bg);width:28px;height:28px;border-radius:50%;">✕</button></div></div>
-      ${!Cloud.creds() ? '<div style="font-size:13px;color:var(--t2);margin-bottom:10px;">Sign in to Cloud Sync first (Settings → Cloud Sync).</div>' : !Pending.gid() ? '<button class="btn-p" id="pn-setup" style="margin-bottom:8px;">Turn on text auto-logging</button><button class="btn-p" id="pn-walk" style="margin-bottom:10px;background:var(--bg);color:var(--blue);border:1px solid var(--border2);">🧭 Walk me through setup</button>' : `<div style="font-size:12px;color:var(--t2);margin-bottom:10px;">Account ID for setup: <code>${Pending.gid()}</code> <button id="pn-copy" style="border:none;background:none;color:var(--blue);font-weight:600;">Copy</button></div>`}
+      ${!Cloud.creds() ? '<div style="font-size:13px;color:var(--t2);margin-bottom:10px;">Sign in to Cloud Sync first (Settings → Account).</div>' : !Pending.gid() ? '<button class="btn-p" id="pn-setup" style="margin-bottom:8px;">Turn on text auto-logging</button><button class="btn-p" id="pn-walk" style="margin-bottom:10px;background:var(--bg);color:var(--blue);border:1px solid var(--border2);">🧭 Walk me through setup</button>' : `<div style="font-size:12px;color:var(--t2);margin-bottom:10px;">Account ID for setup: <code>${Pending.gid()}</code> <button id="pn-copy" style="border:none;background:none;color:var(--blue);font-weight:600;">Copy</button></div>`}
       ${this._reconcileLine()}
       ${rows || '<div style="text-align:center;color:var(--t2);padding:24px;">Nothing pending 🎉</div>'}</div>`;
     document.body.appendChild(ov);
@@ -3538,11 +3573,10 @@ const App = {
       <div class="section-lbl">Sync &amp; Backup</div>
       <div class="group" style="margin-bottom:8px;">
         <div class="set-item" id="s-gh-setup">
-          <div class="set-icon" style="background:var(--blue);">☁️
-          </div>
+          <div class="set-icon" style="background:var(--blue);" id="gh-status-icon">👤</div>
           <div style="flex:1;">
-            <div class="set-name" id="gh-status-name">Cloud Sync</div>
-            <div style="font-size:12px;color:var(--t2);margin-top:1px;" id="gh-status-sub">Sync between iPhone &amp; Mac</div>
+            <div class="set-name" id="gh-status-name">Account</div>
+            <div style="font-size:12px;color:var(--t2);margin-top:1px;" id="gh-status-sub">Profile, password &amp; sync</div>
           </div>
           <span style="color:var(--t3);font-size:12px;">›</span>
         </div>
@@ -3649,8 +3683,9 @@ const App = {
     if (creds?.uid) {
       const el = document.getElementById('gh-status-name');
       const sub = document.getElementById('gh-status-sub');
-      if (el) el.textContent = '✅ Cloud Sync on';
-      if (sub) sub.textContent = `Last sync: ${Cloud.lastSync()}`;
+      if (el) el.textContent = Cloud.user.displayName || 'Account';
+      if (sub) sub.textContent = `${Cloud.user.email} · synced ${Cloud.lastSync().toLowerCase()}`;
+      const ic = document.getElementById('gh-status-icon'); if (ic) ic.textContent = (Cloud.user.displayName || Cloud.user.email)[0].toUpperCase();
     }
     document.getElementById('s-gh-setup').onclick = () => this._buildGitHubSetup();
 
@@ -3973,84 +4008,143 @@ const App = {
     setTimeout(()=>URL.revokeObjectURL(url), 1000);
   },
 
-  // ── Cloud Sync account screen ───────────────────────────────
-  _buildGitHubSetup() {
-    const main = document.getElementById('main');
-    const u = Cloud.user, ok = Cloud.creds();
+  // ── Sign-in gate ─────────────────────────────────────────────
+  _gate(mode) {
+    const g = document.getElementById('auth-gate'), u = Cloud.user;
+    if (Cloud.creds()) {
+      if (!g.classList.contains('off')) { g.classList.add('off'); g.innerHTML = ''; if (this.s?.view) this.renderView(this.s.view); }
+      return;
+    }
+    g.classList.remove('off');
+    mode = u ? 'verify' : (mode || this._gateMode || 'signin'); this._gateMode = mode;
     const esc = x => String(x||'').replace(/&/g,'&amp;').replace(/</g,'&lt;');
-    this._authCb = () => { if (document.getElementById('acct-screen')) this._buildGitHubSetup(); };
-    const item = (id, bg, icon, name, sub, red) => `<div class="set-item" id="${id}" style="cursor:pointer;"><div class="set-icon" style="background:${bg};">${icon}</div><div style="flex:1;"><div class="set-name"${red?' style="color:var(--red);"':''}>${name}</div>${sub?`<div style="font-size:12px;color:var(--t2);">${sub}</div>`:''}</div></div>`;
+    const head = (title, sub) => `<div class="ag-logo">💸</div><div class="ag-title">${title}</div><div class="ag-sub">${sub}</div>`;
+    const body = {
+      signin: head('Welcome back', 'Sign in to see your budget on any device.') + `
+        <input class="fi" id="ag-email" type="email" autocomplete="username" autocapitalize="off" spellcheck="false" placeholder="Email">
+        <input class="fi" id="ag-pw" type="password" autocomplete="current-password" placeholder="Password">
+        <div class="ag-msg" id="ag-msg"></div>
+        <button class="btn-full" id="ag-go">Sign In</button>
+        <button class="ag-link" data-m="forgot">Forgot password?</button>
+        <button class="btn-full ag-alt" data-m="signup">Create an account</button>`,
+      signup: head('Create your account', 'Charges already on this device are uploaded to your new account.') + `
+        <input class="fi" id="ag-name" type="text" autocomplete="name" placeholder="Name">
+        <input class="fi" id="ag-email" type="email" autocomplete="username" autocapitalize="off" spellcheck="false" placeholder="Email">
+        <input class="fi" id="ag-pw" type="password" autocomplete="new-password" placeholder="Password (6+ characters)">
+        <input class="fi" id="ag-pw2" type="password" autocomplete="new-password" placeholder="Confirm password">
+        <div class="ag-msg" id="ag-msg"></div>
+        <button class="btn-full" id="ag-go">Create Account</button>
+        <button class="ag-link" data-m="signin">Already have an account? Sign in</button>`,
+      forgot: head('Reset password', 'We’ll email you a link to choose a new password.') + `
+        <input class="fi" id="ag-email" type="email" autocomplete="username" autocapitalize="off" spellcheck="false" placeholder="Email">
+        <div class="ag-msg" id="ag-msg"></div>
+        <button class="btn-full" id="ag-go">Send Reset Link</button>
+        <button class="ag-link" data-m="signin">‹ Back to sign in</button>`,
+      verify: head('Verify your email', `We sent a link to <strong>${esc(u?.email)}</strong>. Tap it, then come back here. Check spam if you don’t see it.`) + `
+        <div class="ag-msg" id="ag-msg"></div>
+        <button class="btn-full" id="ag-go">I’ve verified my email</button>
+        <button class="btn-full ag-alt" id="ag-resend">Resend email</button>
+        <button class="ag-link" id="ag-out">Use a different account</button>`,
+    }[mode];
+    g.innerHTML = `<div class="ag-box">${body}</div>`;
+    const $ = id => document.getElementById(id), v = id => ($(id)?.value || '').trim();
+    const msg = (h, ok) => { const m = $('ag-msg'); m.innerHTML = h; m.classList.toggle('ok', !!ok); };
+    const run = async fn => { const b = $('ag-go'); b.disabled = true; msg(''); try { await fn(); } catch (e) { msg(Cloud.friendly(e)); } b.disabled = false; };
+    g.querySelectorAll('[data-m]').forEach(b => b.onclick = () => this._gate(b.dataset.m));
+    g.querySelectorAll('.fi').forEach(i => i.onkeydown = e => { if (e.key === 'Enter') $('ag-go').click(); });
+    $('ag-go').onclick = () => run({
+      signin: () => Cloud.signIn(v('ag-email'), $('ag-pw').value),
+      signup: async () => {
+        if (!v('ag-name')) throw new Error('Type your name.');
+        if ($('ag-pw').value !== $('ag-pw2').value) throw new Error('Passwords don’t match.');
+        await Cloud.signUp(v('ag-email'), $('ag-pw').value, v('ag-name'));
+      },
+      forgot: async () => { await Cloud.resetPassword(v('ag-email')); msg('Reset link sent. Check your email.', true); },
+      verify: async () => { if (!await Cloud.checkVerified()) msg('Not verified yet. Tap the link in the email first.'); },
+    }[mode]);
+    if ($('ag-resend')) $('ag-resend').onclick = async () => { try { await Cloud.resendVerify(); msg('Sent. Check your inbox.', true); } catch (e) { msg(Cloud.friendly(e)); } };
+    if ($('ag-out')) $('ag-out').onclick = () => Cloud.signOut();
+  },
+
+  // ── Account & Security ───────────────────────────────────────
+  _buildGitHubSetup() {
+    const main = document.getElementById('main'), u = Cloud.user;
+    if (!u) return;
+    const esc = x => String(x||'').replace(/&/g,'&amp;').replace(/</g,'&lt;');
+    const row = (id, bg, icon, name, sub, red) => `<div class="set-item" id="${id}" style="cursor:pointer;"><div class="set-icon" style="background:${bg};">${icon}</div><div style="flex:1;min-width:0;"><div class="set-name"${red?' style="color:var(--red);"':''}>${name}</div>${sub?`<div style="font-size:12px;color:var(--t2);overflow:hidden;text-overflow:ellipsis;">${sub}</div>`:''}</div>${red?'':'<span style="color:var(--t3);font-size:12px;">›</span>'}</div>`;
+    const name = u.displayName || 'Add your name', initial = (u.displayName || u.email || '?')[0].toUpperCase();
     main.innerHTML = `<div class="view" id="acct-screen">
-      <div style="display:flex;align-items:center;gap:10px;padding:20px 16px 12px;">
-        <button class="hdr-btn" id="gh-back">‹</button>
-        <div class="view-title" style="padding:0;">Cloud Sync</div>
+      <div style="display:flex;align-items:center;gap:10px;padding:20px 16px 12px;"><button class="hdr-btn" id="ac-back">‹</button><div class="view-title" style="padding:0;">Account</div></div>
+      <div style="display:flex;flex-direction:column;align-items:center;padding:4px 16px 18px;">
+        <div style="width:72px;height:72px;border-radius:50%;background:var(--blue);color:#fff;font-size:30px;font-weight:800;display:flex;align-items:center;justify-content:center;">${esc(initial)}</div>
+        <div style="font-size:20px;font-weight:800;margin-top:10px;">${esc(name)}</div>
+        <div style="font-size:13px;color:var(--t2);">${esc(u.email)}</div>
       </div>
-      <div style="margin:0 16px 16px;background:rgba(0,122,255,.06);border:1px solid rgba(0,122,255,.15);border-radius:var(--r);padding:14px;">
-        <div style="font-size:14px;font-weight:700;color:var(--blue);margin-bottom:6px;">How it works</div>
-        <div style="font-size:13px;color:var(--t2);line-height:1.6;">Sign in with the same email on your iPhone and Mac. Spendly saves your data to your <strong>private cloud account</strong> and merges changes between devices automatically. Only you can read it.</div>
-        <button id="gh-guide" style="margin-top:10px;padding:8px 14px;border-radius:10px;background:var(--blue);color:#fff;border:none;font-weight:700;font-size:13px;">📖 Step-by-step guide</button>
+      <div class="section-lbl">Account Info</div>
+      <div class="group" style="margin-bottom:8px;">
+        ${row('ac-name','var(--indigo)','👤','Name', esc(name))}
+        ${row('ac-email','var(--teal)','✉️','Email', esc(u.email) + ' · ✅ verified')}
       </div>
-      ${ok ? `
-      <div style="margin:0 16px 12px;background:rgba(52,199,89,.07);border:1px solid rgba(52,199,89,.2);border-radius:var(--r);padding:14px;display:flex;gap:12px;align-items:center;">
-        <span style="font-size:24px;">✅</span>
-        <div><div style="font-size:14px;font-weight:700;color:var(--green);">Signed in</div>
-          <div style="font-size:12px;color:var(--t2);margin-top:2px;">${esc(u.email)}</div>
-          <div style="font-size:12px;color:var(--t2);margin-top:2px;">Last sync: ${Cloud.lastSync()}</div></div>
+      <div class="section-lbl">Security</div>
+      <div class="group" style="margin-bottom:8px;">
+        ${row('ac-pw','var(--orange,#ff9500)','🔑','Change Password','')}
+        ${row('ac-reset','var(--t3)','📧','Email Me a Reset Link','If you forgot your current password')}
       </div>
-      <div class="group" style="margin-bottom:12px;">
-        ${item('gh-sync-now','var(--blue)','🔄','Sync Now','Merge &amp; save latest data')}
-        ${item('gh-pull','var(--indigo)','⬇️','Pull from Cloud','Replace this device’s data with the cloud copy')}
-        ${item('gh-push','var(--teal)','⬆️','Push to Cloud','Replace the cloud copy with this device’s data')}
-        ${item('gh-signout','var(--t3)','🔌','Sign Out','Your data stays on this device')}
-        ${item('gh-delete','var(--red)','🗑️','Delete Account','Erases your cloud data and this account everywhere',1)}
+      <div class="section-lbl">Sync</div>
+      <div class="group" style="margin-bottom:8px;">
+        ${row('gh-sync-now','var(--blue)','🔄','Sync Now','Last sync: ' + Cloud.lastSync())}
+        ${row('gh-pull','var(--indigo)','⬇️','Pull from Cloud','Replace this device’s data with the cloud copy')}
+        ${row('gh-push','var(--teal)','⬆️','Push to Cloud','Replace the cloud copy with this device’s data')}
+        ${row('gh-guide','var(--green)','📖','How Sync Works','')}
+      </div>
+      <div class="group" style="margin:16px 16px 8px;">
+        ${row('ac-out','var(--t3)','🚪','Sign Out','',1)}
+        ${row('ac-del','var(--red)','🗑️','Delete Account','',1)}
       </div>
       <div id="gh-op-status" style="text-align:center;font-size:13px;color:var(--t2);padding:4px 16px 12px;min-height:24px;"></div>
-      ` : u ? `
-      <div style="margin:0 16px 12px;background:rgba(255,149,0,.1);border-radius:var(--r);padding:14px;font-size:13px;line-height:1.6;">
-        📧 We sent a link to <strong>${esc(u.email)}</strong>. Open it to verify your email, then tap the button below. Check spam if you don’t see it.</div>
-      <div style="padding:0 16px 8px;">
-        <button class="btn-full" id="gh-verified">I’ve verified my email</button>
-        <button class="btn-full" id="gh-resend" style="background:var(--bg);color:var(--blue);border:1px solid var(--border2);">Resend email</button>
-        <button class="btn-full" id="gh-signout" style="background:var(--bg);color:var(--t2);border:1px solid var(--border2);">Use a different email</button>
-        <div id="gh-op-status" style="font-size:13px;color:var(--t2);margin:8px 0;min-height:18px;line-height:1.5;"></div>
-      </div>
-      ` : `
-      <div style="padding:0 16px 8px;">
-        <input class="fi" id="gh-email" type="email" autocomplete="username" autocapitalize="off" spellcheck="false" placeholder="Email">
-        <input class="fi" id="gh-pw" type="password" autocomplete="current-password" placeholder="Password (6+ characters)" style="margin-top:8px;">
-        <div id="gh-op-status" style="font-size:13px;color:var(--t2);margin:8px 0;min-height:18px;line-height:1.5;"></div>
-        <button class="btn-full" id="gh-signin" style="margin-top:0;">Sign In</button>
-        <button class="btn-full" id="gh-signup" style="background:var(--indigo);">Create Account</button>
-        <button id="gh-forgot" style="display:block;margin:10px auto 0;border:none;background:none;color:var(--blue);font-weight:600;font-size:13px;">Forgot password?</button>
-        <div style="font-size:12px;color:var(--t3);margin-top:8px;line-height:1.5;">New here? Create Account uploads the charges already on this device. Signing in on a second device merges both.</div>
-      </div>`}
-      <div style="height:8px;"></div>
     </div>`;
-
     const $ = id => document.getElementById(id);
     const status = s => { const el = $('gh-op-status'); if (el) el.innerHTML = s; };
-    const run = async (msg, fn) => { status('⏳ ' + msg); try { await fn(); } catch (e) { status('❌ ' + Cloud.friendly(e)); } };
-    $('gh-back').onclick = () => { this._authCb = null; this._buildSettings(); };
+    const run = async (m, fn) => { status('⏳ ' + m); try { await fn(); } catch (e) { status('❌ ' + Cloud.friendly(e)); } };
+    $('ac-back').onclick = () => this._buildSettings();
     $('gh-guide').onclick = () => this._openGuide('sync');
-    if ($('gh-signout')) $('gh-signout').onclick = () => run('Signing out…', async () => { await Cloud.signOut(); this.toast('Signed out'); });
-    if (ok) {
-      $('gh-sync-now').onclick = () => run('Syncing…', async () => { await Cloud.sync(); this.renderView(this.s.view); this._buildGitHubSetup(); });
-      $('gh-pull').onclick = () => { if (confirm('This will overwrite your local data with the cloud copy. Continue?')) run('Pulling…', async () => { await Cloud.pull(); this.renderView(this.s.view); this._buildGitHubSetup(); this.toast('Pulled from cloud ✓'); }); };
-      $('gh-push').onclick = () => run('Pushing…', async () => { await Cloud.push(); status('✅ Pushed successfully!'); this.toast('Pushed to cloud ✓'); });
-      $('gh-delete').onclick = () => {
-        if (!confirm('Delete your account? This erases your cloud data and wipes Spendly on every signed-in device. Export a CSV backup first if you want one.')) return;
-        const pw = prompt('Type your password to confirm'); if (!pw) return;
-        run('Deleting…', () => Cloud.deleteAccount(pw));
-      };
-    } else if (u) {
-      $('gh-verified').onclick = () => run('Checking…', async () => { if (await Cloud.checkVerified()) { this.toast('Email verified. Syncing ✓'); this._buildGitHubSetup(); } else status('Not verified yet. Tap the link in the email first.'); });
-      $('gh-resend').onclick = () => run('Sending…', async () => { await Cloud.resendVerify(); status('✅ Sent. Check your inbox.'); });
-    } else {
-      const creds = () => [$('gh-email').value.trim(), $('gh-pw').value];
-      $('gh-signin').onclick = () => run('Signing in…', async () => { const [e, p] = creds(); await Cloud.signIn(e, p); this.toast('Signed in ✓'); });
-      $('gh-signup').onclick = () => run('Creating account…', async () => { const [e, p] = creds(); await Cloud.signUp(e, p); this.toast('Check your email to verify 📧'); });
-      $('gh-forgot').onclick = () => { const e = $('gh-email').value.trim(); if (!e) { status('Type your email first.'); return; } run('Sending…', async () => { await Cloud.resetPassword(e); status('✅ Password reset email sent.'); }); };
-    }
+    $('ac-name').onclick = () => this._acctForm('Name', 'Shown on your account.', [['n','text','Name',u.displayName||'','name']], async f => {
+      if (!f.n) throw new Error('Type a name.'); await Cloud.updateName(f.n); return 'Name updated ✓'; });
+    $('ac-email').onclick = () => this._acctForm('Change Email', 'We’ll send a link to your new address. Your email changes once you tap it, and you’ll sign in with the new one.',
+      [['e','email','New email','','username'],['p','password','Current password','','current-password']], async f => {
+      await Cloud.changeEmail(f.p, f.e); return 'Check ' + f.e + ' for the confirmation link 📧'; });
+    $('ac-pw').onclick = () => this._acctForm('Change Password', 'Use at least 6 characters. Your other devices stay signed in.',
+      [['c','password','Current password','','current-password'],['n','password','New password','','new-password'],['n2','password','Confirm new password','','new-password']], async f => {
+      if (f.n !== f.n2) throw new Error('New passwords don’t match.'); await Cloud.changePassword(f.c, f.n); return 'Password changed ✓'; });
+    $('ac-reset').onclick = () => run('Sending…', async () => { await Cloud.resetPassword(u.email); status('✅ Reset link sent to ' + esc(u.email)); });
+    $('gh-sync-now').onclick = () => run('Syncing…', async () => { await Cloud.sync(); this.renderView(this.s.view); this._buildGitHubSetup(); this.toast('Synced ✓'); });
+    $('gh-pull').onclick = () => { if (confirm('This will overwrite your local data with the cloud copy. Continue?')) run('Pulling…', async () => { await Cloud.pull(); this._buildGitHubSetup(); this.toast('Pulled from cloud ✓'); }); };
+    $('gh-push').onclick = () => run('Pushing…', async () => { await Cloud.push(); status('✅ Pushed successfully!'); });
+    $('ac-out').onclick = () => { if (confirm('Sign out? Your data is saved to the cloud and removed from this device.')) run('Saving and signing out…', () => Cloud.signOut()); };
+    $('ac-del').onclick = () => {
+      if (!confirm('Delete your account? This erases your cloud data and wipes Spendly on every signed-in device. Export a CSV backup first if you want one.')) return;
+      this._acctForm('Delete Account', 'This can’t be undone. Type your password to confirm.', [['p','password','Password','','current-password']],
+        async f => { await Cloud.deleteAccount(f.p); return ''; }, 'Delete Account Forever');
+    };
+  },
+  // Small form sheet for account changes. submit(values) returns a success toast.
+  _acctForm(title, note, fields, submit, btn) {
+    const ov = document.createElement('div'); ov.className = 'quick-add-overlay';
+    ov.innerHTML = `<div class="quick-add-sheet"><div style="display:flex;justify-content:space-between;align-items:center;"><div style="font-size:18px;font-weight:800;">${title}</div><button id="af-x" style="border:none;background:var(--bg);width:28px;height:28px;border-radius:50%;">✕</button></div>
+      <div style="font-size:13px;color:var(--t2);margin:6px 0 4px;line-height:1.5;">${note}</div>
+      ${fields.map(([k,type,ph,val,ac]) => `<input class="fi" data-k="${k}" type="${type}" placeholder="${ph}" autocomplete="${ac}" autocapitalize="off" style="margin-top:10px;" value="${String(val).replace(/"/g,'&quot;')}">`).join('')}
+      <div id="af-msg" style="font-size:13px;color:var(--red);min-height:18px;margin-top:8px;"></div>
+      <button class="btn-full" id="af-go"${btn?' style="background:var(--red);"':''}>${btn||'Save'}</button></div>`;
+    document.body.appendChild(ov);
+    const close = () => ov.remove();
+    ov.querySelector('#af-x').onclick = close; ov.addEventListener('click', e => { if (e.target === ov) close(); });
+    ov.querySelector('.fi').focus();
+    ov.querySelector('#af-go').onclick = async () => {
+      const f = {}; ov.querySelectorAll('.fi').forEach(i => f[i.dataset.k] = i.type === 'password' ? i.value : i.value.trim());
+      const b = ov.querySelector('#af-go'); b.disabled = true;
+      try { const m = await submit(f); close(); if (m) this.toast(m); if (document.getElementById('acct-screen')) this._buildGitHubSetup(); }
+      catch (e) { ov.querySelector('#af-msg').textContent = Cloud.friendly(e); b.disabled = false; }
+    };
   },
 
   // ── First-run onboarding ─────────────────────────────────────

@@ -1,5 +1,15 @@
 [
 {
+  "version": "2.0.0",
+  "date": "2026-12-08",
+  "url": "https://raw.githubusercontent.com/isaac-einstein36/spendly/main/index.html",
+  "notes": [
+    "Firebase authentication",
+    "Email/password sign-in"
+  ]
+}, 
+  
+{
   "version": "1.43.0",
   "date": "2026-12-05",
   "url": "https://raw.githubusercontent.com/isaac-einstein36/spendly/main/index.html",

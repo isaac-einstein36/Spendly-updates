@@ -895,7 +895,7 @@ export default {
 // ============================================================
 
 // ── Version ──────────────────────────────────────────────────
-const CURRENT_VERSION = '2.3.0';
+const CURRENT_VERSION = '2.4.0';
 // Where the in-app feedback form sends email. Put your address between the quotes.
 const FEEDBACK_EMAIL = '';
 
@@ -1054,6 +1054,26 @@ const Cloud = {
     const byId = new Map();
     remoteTxs.forEach(t => byId.set(t.id, t));
     localTxs.forEach(t => { const r = byId.get(t.id); byId.set(t.id, (!r || (t._mod || '') >= (r._mod || '')) ? t : r); });
+    // The same charge can exist on two devices under different ids (e.g. each imported the same CSV).
+    // Pair up look-alikes across the two sides and keep one, chosen by id so every device keeps the same one.
+    // Several identical charges on the SAME device are never touched.
+    {
+      const sg = x => [x.date, x.amount, x.category, x.subcategory||'', x.payee||'', x.note||''].join('|');
+      const lIds = new Set(localTxs.map(x => x.id)), rIds = new Set(remoteTxs.map(x => x.id)), lo = new Map(), ro = new Map(), now = new Date().toISOString();
+      byId.forEach(x => { if (mergedDeleted[x.id]) return; const l = lIds.has(x.id), r = rIds.has(x.id); if (l === r) return; const m = l ? lo : ro; (m.get(sg(x)) || m.set(sg(x), []).get(sg(x))).push(x); });
+      let dropped = 0;
+      lo.forEach((a, s) => {
+        const b = ro.get(s); if (!b) return;
+        a.sort((x, y) => x.id < y.id ? -1 : 1); b.sort((x, y) => x.id < y.id ? -1 : 1);
+        for (let i = 0; i < Math.min(a.length, b.length); i++) {
+          const keep = a[i].id < b[i].id ? a[i] : b[i], drop = keep === a[i] ? b[i] : a[i];
+          if (!keep.payment_method && drop.payment_method) { keep.payment_method = drop.payment_method; keep._mod = now; }
+          if (!keep.budget_ids?.length && drop.budget_ids?.length) { keep.budget_ids = drop.budget_ids; keep._mod = now; }
+          byId.delete(drop.id); mergedDeleted[drop.id] = now; dropped++;
+        }
+      });
+      if (dropped) DB.set('deletedIds', mergedDeleted);
+    }
     const merged = [...byId.values()].filter(t => !mergedDeleted[t.id]);
     const changedLocal = this._sig(merged) !== this._sig(localTxs);
     const needPush     = this._sig(merged) !== this._sig(remoteTxs) || JSON.stringify(mergedDeleted) !== JSON.stringify(remote.deletedIds || {});
@@ -3685,6 +3705,13 @@ const App = {
           </div>
           <span style="color:var(--t3);font-size:12px;">›</span>
         </div>
+        <div class="set-item" id="s-dedupe" style="cursor:pointer;">
+          <div class="set-icon" style="background:var(--orange,#ff9500);">🧹</div>
+          <div style="flex:1;">
+            <div class="set-name">Remove Duplicate Charges</div>
+            <div style="font-size:12px;color:var(--t2);margin-top:1px;">Fixes charges doubled by syncing or importing</div>
+          </div>
+        </div>
         <div class="set-item" id="s-repair">
           <div class="set-icon" style="background:var(--teal);">🔧</div>
           <div style="flex:1;">
@@ -3769,6 +3796,7 @@ const App = {
     };
 
     document.getElementById('s-repair').onclick = ()=>this._repairDates();
+    document.getElementById('s-dedupe').onclick = ()=>this._removeDuplicates();
     document.getElementById('s-updates').onclick = ()=>this._buildUpdatesSettings();
     document.getElementById('s-restart').onclick = ()=>{
       if(confirm('This will clear ALL data (charges, categories, budgets, recurring) and show the welcome screen. You stay signed in to Cloud Sync.\n\nContinue?')) {
@@ -4047,6 +4075,33 @@ const App = {
     };
     reader.readAsText(file);
     document.getElementById('csv-file-input').value='';
+  },
+
+  // Remove duplicate charges: same date, amount, category, subcategory, payee and note.
+  // Keeps the oldest copy, carries over its payment method / plans, and records the rest as deleted so sync can't bring them back.
+  _removeDuplicates() {
+    const txs = this.txs(), sg = x => [x.date, x.amount, x.category, x.subcategory||'', x.payee||'', x.note||''].join('|');
+    const groups = new Map();
+    txs.forEach(x => (groups.get(sg(x)) || groups.set(sg(x), []).get(sg(x))).push(x));
+    const dupes = [...groups.values()].filter(g => g.length > 1), extra = dupes.reduce((n, g) => n + g.length - 1, 0);
+    if (!extra) { this.toast('No duplicate charges found ✓'); return; }
+    const sample = dupes.slice(0, 3).map(g => `${g[0].date} · $${g[0].amount} · ${g[0].payee || g[0].category}`).join('\n');
+    if (!confirm(`Found ${extra} duplicate charge${extra>1?'s':''} (identical date, amount, category, payee and note).\n\n${sample}${dupes.length>3?'\n…':''}\n\nKeep one copy of each and remove the rest? If you really made the same purchase twice on one day, add it back afterwards.`)) return;
+    const gone = new Set(), now = new Date().toISOString(), deleted = DB.get('deletedIds', {});
+    dupes.forEach(g => {
+      g.sort((a, b) => (a.createdAt || '').localeCompare(b.createdAt || '') || (a.id < b.id ? -1 : 1));
+      const keep = g[0];
+      g.slice(1).forEach(d => {
+        if (!keep.payment_method && d.payment_method) keep.payment_method = d.payment_method;
+        if (!keep.budget_ids?.length && d.budget_ids?.length) keep.budget_ids = d.budget_ids;
+        gone.add(d.id); deleted[d.id] = now;
+      });
+    });
+    DB.set('deletedIds', deleted);
+    this.saveTxs(txs.filter(x => !gone.has(x.id)));
+    this.toast(`Removed ${extra} duplicate${extra>1?'s':''} ✓`);
+    this._refreshView();
+    if (Cloud.creds()) Cloud.sync(true).catch(() => {});
   },
 
   // Fix already-imported transactions with bad date formats
